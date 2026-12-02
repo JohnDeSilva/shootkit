@@ -1,4 +1,8 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
 """Copy videos, Insta360 360° videos, photos, and their associated metadata into a project folder.
 
 Routing layout:
@@ -17,6 +21,8 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -25,22 +31,16 @@ import struct
 import subprocess
 import sys
 import time
+import tomllib
 import xml.etree.ElementTree as ET
 from collections import Counter, deque
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
+from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, BinaryIO
-
-if TYPE_CHECKING:
-    from typing_extensions import Self
-
-if sys.version_info >= (3, 11):
-    import tomllib as _tomllib
-else:
-    _tomllib = None
+from typing import Any, BinaryIO, Self, TypeVar
 
 VIDEO_EXTENSIONS: set[str] = {
     ".mp4",
@@ -151,10 +151,52 @@ VIDEO_360_METADATA_EXTENSIONS: set[str] = {
     ".json",
 }
 
-VALID_DATE_PRIORITIES: set[str] = {"auto", "filename", "metadata", "earliest"}
-VALID_SORT_ORDERS: set[str] = {"smallest", "largest", "date", "default"}
+class DatePriority(StrEnum):
+    AUTO = "auto"
+    FILENAME = "filename"
+    METADATA = "metadata"
+    EARLIEST = "earliest"
+
+
+class SortOrder(StrEnum):
+    SMALLEST = "smallest"
+    LARGEST = "largest"
+    DATE = "date"
+    DEFAULT = "default"
+
+
+class PostVerifyMode(StrEnum):
+    NONE = "none"
+    FAST = "fast"
+    FULL = "full"
+
+
+class VerifyMode(StrEnum):
+    FAST = "fast"
+    FULL = "full"
+
+
+class TransferAction(StrEnum):
+    COPY = "copy"
+    SKIP = "skip"
+    RENAME = "rename"
+    RESUME = "resume"
+    FORCE = "force"
+
+
+class VerifyIssueKind(StrEnum):
+    MISSING = "missing"
+    PARTIAL = "partial"
+    SIZE = "size"
+    CORRUPT = "corrupt"
+
+
+_EnumT = TypeVar("_EnumT", bound=StrEnum)
+
 VALID_FOLDER_PLACEHOLDERS: set[str] = {"year", "month", "day", "date", "file_type", "ext"}
 DEFAULT_CONFIG_NAME = "import_media.toml"
+MANIFEST_FILENAME = ".import_media_manifest.json"
+MANIFEST_VERSION = 1
 
 
 def _format_errno(exc: OSError) -> str:
@@ -303,164 +345,6 @@ def _normalize_extensions(exts: Any, *, field_name: str = "extensions", cfg_path
     return result
 
 
-def _strip_toml_comment(line: str) -> str:
-    """Strip a # comment from a TOML line while preserving # inside quoted strings."""
-    in_double = False
-    in_single = False
-    escaped = False
-    for idx, ch in enumerate(line):
-        if escaped:
-            escaped = False
-            continue
-        if in_double:
-            if ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_double = False
-        elif in_single:
-            if ch == "'":
-                in_single = False
-        else:
-            if ch == '"':
-                in_double = True
-            elif ch == "'":
-                in_single = True
-            elif ch == "#":
-                return line[:idx]
-    return line
-
-
-def _parse_toml_scalar(raw: str, line_no: int) -> Any:
-    """Parse a TOML scalar value (string, bool, or int)."""
-    val = raw.strip()
-    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
-        inner = val[1:-1]
-        out: list[str] = []
-        i = 0
-        while i < len(inner):
-            ch = inner[i]
-            if ch == "\\" and i + 1 < len(inner):
-                nxt = inner[i + 1]
-                escapes = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\"}
-                out.append(escapes.get(nxt, nxt))
-                i += 2
-            else:
-                out.append(ch)
-                i += 1
-        return "".join(out)
-    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
-        return val[1:-1]
-    if val == "true":
-        return True
-    if val == "false":
-        return False
-    if re.fullmatch(r"[+-]?\d+", val):
-        return int(val)
-    raise ValueError(f"Unsupported TOML value on line {line_no}: {val!r}")
-
-
-def _split_toml_array(body: str, line_no: int) -> list[Any]:
-    """Parse the comma-separated items inside a TOML [...] array."""
-    items: list[Any] = []
-    buf: list[str] = []
-    in_double = False
-    in_single = False
-    escaped = False
-
-    for ch in body:
-        if escaped:
-            buf.append(ch)
-            escaped = False
-            continue
-        if in_double:
-            buf.append(ch)
-            if ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_double = False
-        elif in_single:
-            buf.append(ch)
-            if ch == "'":
-                in_single = False
-        else:
-            if ch == '"':
-                in_double = True
-                buf.append(ch)
-            elif ch == "'":
-                in_single = True
-                buf.append(ch)
-            elif ch == ",":
-                token = "".join(buf).strip()
-                if token:
-                    items.append(_parse_toml_scalar(token, line_no))
-                buf = []
-            else:
-                buf.append(ch)
-
-    if in_double or in_single:
-        raise ValueError(f"Unterminated string in TOML array near line {line_no}")
-    token = "".join(buf).strip()
-    if token:
-        items.append(_parse_toml_scalar(token, line_no))
-    return items
-
-
-def _parse_toml_simple(text: str) -> dict[str, Any]:
-    """Minimal zero-dependency TOML parser fallback for Python 3.9/3.10."""
-    root: dict[str, Any] = {}
-    current: dict[str, Any] = root
-    lines = text.splitlines()
-    i = 0
-
-    while i < len(lines):
-        line_no = i + 1
-        cleaned = _strip_toml_comment(lines[i]).strip()
-        i += 1
-        if not cleaned:
-            continue
-
-        if cleaned.startswith("[") and cleaned.endswith("]") and not cleaned.startswith("[["):
-            section = cleaned[1:-1].strip()
-            parts = [p.strip().strip('"').strip("'") for p in section.split(".") if p.strip()]
-            if not parts:
-                raise ValueError(f"Empty TOML table header on line {line_no}")
-            target = root
-            for part in parts:
-                nxt = target.setdefault(part, {})
-                if not isinstance(nxt, dict):
-                    raise TypeError(f"TOML key conflict at {section!r} on line {line_no}")
-                target = nxt
-            current = target
-            continue
-
-        if "=" not in cleaned:
-            raise ValueError(f"Expected 'key = value' on line {line_no}: {cleaned!r}")
-        key_raw, val_raw = cleaned.split("=", 1)
-        key = key_raw.strip().strip('"').strip("'")
-        val = val_raw.strip()
-
-        if val.startswith("["):
-            acc = val
-            while not acc.rstrip().endswith("]"):
-                if i >= len(lines):
-                    raise ValueError(f"Unterminated TOML array for {key!r} starting at line {line_no}")
-                acc += " " + _strip_toml_comment(lines[i]).strip()
-                i += 1
-            body = acc.strip()[1:-1]
-            current[key] = _split_toml_array(body, line_no)
-        else:
-            current[key] = _parse_toml_scalar(val, line_no)
-
-    return root
-
-
-def parse_toml(text: str) -> dict[str, Any]:
-    """Parse TOML using stdlib tomllib (Python 3.11+) or built-in fallback (Python 3.9/3.10)."""
-    if _tomllib is not None:
-        return _tomllib.loads(text)
-    return _parse_toml_simple(text)
-
-
 @dataclass
 class MediaTypeConfig:
     key: str
@@ -479,11 +363,12 @@ class MediaTypeConfig:
 
 @dataclass
 class ImportConfig:
-    date_priority: str
-    sort_order: str
+    date_priority: DatePriority
+    sort_order: SortOrder
     recursive: bool
     verbose: bool
     scroll_lines: int
+    post_verify: PostVerifyMode
     video: MediaTypeConfig
     video_360: MediaTypeConfig
     photo: MediaTypeConfig
@@ -514,11 +399,12 @@ class ImportConfig:
 
 def default_config() -> ImportConfig:
     return ImportConfig(
-        date_priority="auto",
-        sort_order="smallest",
+        date_priority=DatePriority.AUTO,
+        sort_order=SortOrder.SMALLEST,
         recursive=True,
         verbose=False,
         scroll_lines=10,
+        post_verify=PostVerifyMode.NONE,
         video=MediaTypeConfig(
             key="video",
             label="Videos",
@@ -642,6 +528,7 @@ def render_default_toml() -> str:
         f"verbose = {'true' if cfg.verbose else 'false'}  "
         "# Show destination paths per file type and detected date sources\n"
         f"scroll_lines = {cfg.scroll_lines}  # Max files shown in the live scrolling box\n"
+        f'post_verify = "{cfg.post_verify}"  # none | fast | full (verify after transfer completes)\n'
         "\n"
         "# Standard video clips (cameras, drones, phones, screen recordings) and their sidecars.\n"
         "[types.video]\n"
@@ -702,6 +589,15 @@ def _require_toml_str(val: Any, field_name: str, cfg_path: Path, *, allow_empty:
     return val
 
 
+def _require_toml_enum(enum_cls: type[_EnumT], val: Any, field_name: str, cfg_path: Path) -> _EnumT:
+    raw = _require_toml_str(val, field_name, cfg_path).strip().lower()
+    try:
+        return enum_cls(raw)
+    except ValueError as exc:
+        allowed = ", ".join(sorted(m.value for m in enum_cls))
+        raise ValueError(f"Invalid {field_name} {raw!r} in {cfg_path} (expected one of: {allowed}).") from exc
+
+
 def load_config(explicit_path: Path | None, project_dir: Path) -> ImportConfig:
     """Load import_media.toml from --config, <project>, or script directory, falling back to defaults."""
     cfg = default_config()
@@ -749,8 +645,8 @@ def load_config(explicit_path: Path | None, project_dir: Path) -> ImportConfig:
         raise _os_error("reading config file", exc, src=resolved_cfg) from exc
 
     try:
-        data = parse_toml(raw_text)
-    except (ValueError, TypeError) as exc:
+        data = tomllib.loads(raw_text)
+    except tomllib.TOMLDecodeError as exc:
         raise ImportMediaError(
             operation="parsing TOML config file",
             src=resolved_cfg,
@@ -765,21 +661,11 @@ def load_config(explicit_path: Path | None, project_dir: Path) -> ImportConfig:
             f"Invalid [general] section in {resolved_cfg}: expected a TOML table, got {type(general).__name__}."
         )
     if "date_priority" in general:
-        dp = _require_toml_str(general["date_priority"], "general.date_priority", resolved_cfg).strip().lower()
-        if dp not in VALID_DATE_PRIORITIES:
-            raise ValueError(
-                f"Invalid general.date_priority {dp!r} in {resolved_cfg} "
-                f"(expected one of: {', '.join(sorted(VALID_DATE_PRIORITIES))})."
-            )
-        cfg.date_priority = dp
+        cfg.date_priority = _require_toml_enum(
+            DatePriority, general["date_priority"], "general.date_priority", resolved_cfg
+        )
     if "sort_order" in general:
-        so = _require_toml_str(general["sort_order"], "general.sort_order", resolved_cfg).strip().lower()
-        if so not in VALID_SORT_ORDERS:
-            raise ValueError(
-                f"Invalid general.sort_order {so!r} in {resolved_cfg} "
-                f"(expected one of: {', '.join(sorted(VALID_SORT_ORDERS))})."
-            )
-        cfg.sort_order = so
+        cfg.sort_order = _require_toml_enum(SortOrder, general["sort_order"], "general.sort_order", resolved_cfg)
     if "recursive" in general:
         cfg.recursive = _require_toml_bool(general["recursive"], "general.recursive", resolved_cfg)
     if "verbose" in general:
@@ -791,6 +677,10 @@ def load_config(explicit_path: Path | None, project_dir: Path) -> ImportConfig:
                 f"Invalid general.scroll_lines ({sl!r}) in {resolved_cfg}: expected an integer >= 1."
             )
         cfg.scroll_lines = sl
+    if "post_verify" in general:
+        cfg.post_verify = _require_toml_enum(
+            PostVerifyMode, general["post_verify"], "general.post_verify", resolved_cfg
+        )
 
     types_tbl = data.get("types", {})
     if not isinstance(types_tbl, dict):
@@ -912,7 +802,7 @@ TIFF_EXIF_EXTENSIONS: set[str] = {
 
 # Seconds between 1904-01-01T00:00:00Z (QuickTime/MP4 epoch) and 1970-01-01T00:00:00Z
 MAC_EPOCH_OFFSET = 2082844800
-MATROSKA_EPOCH = datetime(2001, 1, 1, tzinfo=timezone.utc)
+MATROSKA_EPOCH = datetime(2001, 1, 1, tzinfo=UTC)
 
 ISO_DATE_RE = re.compile(
     r"(?P<year>\d{4})[-:/](?P<month>\d{2})[-:/](?P<day>\d{2})"
@@ -971,7 +861,7 @@ def parse_date_string(value: str, convert_utc_to_local: bool = True) -> datetime
     try:
         if tz_str:
             if tz_str == "Z":
-                dt = datetime(year, month, day, hour, minute, second, tzinfo=timezone.utc)
+                dt = datetime(year, month, day, hour, minute, second, tzinfo=UTC)
                 return dt.astimezone() if convert_utc_to_local else dt
             sign = 1 if tz_str[0] == "+" else -1
             digits = tz_str[1:].replace(":", "")
@@ -1507,7 +1397,7 @@ def extract_date_from_mp4(video_path: Path) -> tuple[datetime, str] | None:
                     if creation_time > MAC_EPOCH_OFFSET:
                         unix_ts = creation_time - MAC_EPOCH_OFFSET
                         try:
-                            candidate = datetime.fromtimestamp(unix_ts, tz=timezone.utc).astimezone()
+                            candidate = datetime.fromtimestamp(unix_ts, tz=UTC).astimezone()
                             if 1990 <= candidate.year <= 2100:
                                 mvhd_dt = candidate
                         except (OSError, OverflowError, ValueError):
@@ -1738,24 +1628,24 @@ def extract_date_from_filesystem(path: Path) -> tuple[datetime, str]:
 def choose_shoot_date(
     media_path: Path,
     embedded: tuple[datetime, str] | None,
-    date_priority: str = "auto",
+    date_priority: DatePriority = DatePriority.AUTO,
     filename_date: tuple[datetime, str] | None = None,
 ) -> tuple[datetime, str]:
     """Combine embedded metadata, filename date, mdls, and filesystem created/modified time."""
     if filename_date is None:
         filename_date = extract_date_from_filename(media_path)
 
-    if date_priority == "filename":
+    if date_priority is DatePriority.FILENAME:
         return filename_date or embedded or extract_date_from_mdls(media_path) or extract_date_from_filesystem(
             media_path
         )
 
-    if date_priority == "metadata":
+    if date_priority is DatePriority.METADATA:
         return embedded or filename_date or extract_date_from_mdls(media_path) or extract_date_from_filesystem(
             media_path
         )
 
-    if date_priority == "earliest":
+    if date_priority is DatePriority.EARLIEST:
         candidates: list[tuple[datetime, str]] = [
             c
             for c in (embedded, filename_date, extract_date_from_mdls(media_path))
@@ -1780,11 +1670,11 @@ def choose_shoot_date(
 def get_video_shoot_date(
     video_path: Path,
     sidecars: Sequence[Path],
-    date_priority: str = "auto",
+    date_priority: DatePriority = DatePriority.AUTO,
 ) -> tuple[datetime, str]:
     """Determine when a video was shot using metadata, filename date, and created time."""
     filename_date = extract_date_from_filename(video_path)
-    if date_priority == "filename" and filename_date is not None:
+    if date_priority is DatePriority.FILENAME and filename_date is not None:
         return filename_date
 
     embedded: tuple[datetime, str] | None = extract_date_from_xml(sidecars)
@@ -1803,11 +1693,11 @@ def get_video_shoot_date(
 def get_photo_shoot_date(
     photo_path: Path,
     sidecars: Sequence[Path],
-    date_priority: str = "auto",
+    date_priority: DatePriority = DatePriority.AUTO,
 ) -> tuple[datetime, str]:
     """Determine when a photo was shot using EXIF/metadata, filename date, and created time."""
     filename_date = extract_date_from_filename(photo_path)
-    if date_priority == "filename" and filename_date is not None:
+    if date_priority is DatePriority.FILENAME and filename_date is not None:
         return filename_date
 
     embedded: tuple[datetime, str] | None = extract_date_from_photo_exif(photo_path)
@@ -1819,7 +1709,165 @@ def get_photo_shoot_date(
     return choose_shoot_date(photo_path, embedded, date_priority=date_priority, filename_date=filename_date)
 
 
-VERIFY_CHUNK_SIZE = 1024 * 1024
+HASH_CHUNK_SIZE = 1024 * 1024
+VERIFY_CHUNK_SIZE = 64 * 1024
+
+
+def hash_file_blake2b(
+    path: Path,
+    *,
+    max_bytes: int | None = None,
+    on_chunk: Callable[[int], None] | None = None,
+) -> str:
+    """Compute a BLAKE2b hex digest of a file (or its first max_bytes bytes)."""
+    hasher = hashlib.blake2b()
+    remaining = max_bytes
+    with path.open("rb") as fh:
+        while True:
+            step = HASH_CHUNK_SIZE if remaining is None else min(HASH_CHUNK_SIZE, remaining)
+            if step <= 0:
+                break
+            buf = fh.read(step)
+            if not buf:
+                break
+            hasher.update(buf)
+            if on_chunk is not None:
+                on_chunk(len(buf))
+            if remaining is not None:
+                remaining -= len(buf)
+    return hasher.hexdigest()
+
+
+@dataclass
+class ManifestEntry:
+    src_path: str
+    src_size: int
+    src_mtime_ns: int
+    dest_rel: str
+    blake2b: str | None
+    type_key: str
+    category: str
+    ext: str
+    shoot_date: str
+    date_source: str
+    date_priority: str
+    is_primary: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "src_size": self.src_size,
+            "src_mtime_ns": self.src_mtime_ns,
+            "dest_rel": self.dest_rel,
+            "blake2b": self.blake2b,
+            "type_key": self.type_key,
+            "category": self.category,
+            "ext": self.ext,
+            "shoot_date": self.shoot_date,
+            "date_source": self.date_source,
+            "date_priority": self.date_priority,
+            "is_primary": self.is_primary,
+        }
+
+    @classmethod
+    def from_dict(cls, src_path: str, data: dict[str, Any]) -> ManifestEntry | None:
+        try:
+            src_size = int(data["src_size"])
+            src_mtime_ns = int(data["src_mtime_ns"])
+            dest_rel = str(data["dest_rel"])
+            blake2b_raw = data.get("blake2b")
+            blake2b = str(blake2b_raw) if isinstance(blake2b_raw, str) and blake2b_raw else None
+            type_key = str(data.get("type_key", ""))
+            category = str(data.get("category", "Metadata"))
+            ext = str(data.get("ext", "FILE"))
+            shoot_date = str(data.get("shoot_date", ""))
+            date_source = str(data.get("date_source", "manifest"))
+            date_priority = str(data.get("date_priority", "auto"))
+            is_primary = bool(data.get("is_primary", True))
+        except (KeyError, TypeError, ValueError):
+            return None
+        if src_size < 0 or not dest_rel:
+            return None
+        return cls(
+            src_path=src_path,
+            src_size=src_size,
+            src_mtime_ns=src_mtime_ns,
+            dest_rel=dest_rel,
+            blake2b=blake2b,
+            type_key=type_key,
+            category=category,
+            ext=ext,
+            shoot_date=shoot_date,
+            date_source=date_source,
+            date_priority=date_priority,
+            is_primary=is_primary,
+        )
+
+
+class TransferManifest:
+    """Crash-safe per-file transfer manifest stored at <project>/.import_media_manifest.json."""
+
+    def __init__(self, project_dir: Path) -> None:
+        self.project_dir = project_dir
+        self.path = project_dir / MANIFEST_FILENAME
+        self.entries: dict[str, ManifestEntry] = {}
+        self.loaded_from_disk = False
+        self._dirty_count = 0
+        self._last_save = time.monotonic()
+
+    @classmethod
+    def load(cls, project_dir: Path, warnings: list[str] | None = None) -> TransferManifest:
+        manifest = cls(project_dir)
+        if not manifest.path.is_file():
+            return manifest
+        try:
+            raw = json.loads(manifest.path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if warnings is not None:
+                warnings.append(f"Could not read manifest {manifest.path}: {exc} (continuing without cached manifest)")
+            return manifest
+        if not isinstance(raw, dict) or not isinstance(raw.get("entries"), dict):
+            if warnings is not None:
+                warnings.append(f"Invalid manifest format in {manifest.path} (continuing without cached manifest)")
+            return manifest
+        for src_key, item in raw["entries"].items():
+            if not isinstance(src_key, str) or not isinstance(item, dict):
+                continue
+            entry = ManifestEntry.from_dict(src_key, item)
+            if entry is not None:
+                manifest.entries[src_key] = entry
+        manifest.loaded_from_disk = True
+        return manifest
+
+    def get(self, src: Path) -> ManifestEntry | None:
+        return self.entries.get(str(src))
+
+    def record(self, entry: ManifestEntry) -> None:
+        self.entries[entry.src_path] = entry
+        self._dirty_count += 1
+        now = time.monotonic()
+        if self._dirty_count >= 25 or (now - self._last_save) >= 2.0:
+            self.save()
+
+    def save(self, *, force: bool = False, warnings: list[str] | None = None) -> None:
+        if not force and self._dirty_count == 0:
+            return
+        payload = {
+            "version": MANIFEST_VERSION,
+            "hash_algorithm": "blake2b",
+            "entries": {k: v.to_dict() for k, v in sorted(self.entries.items())},
+        }
+        tmp_path = self.path.with_name(f".{self.path.name}.tmp")
+        try:
+            tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_path, self.path)
+            self._dirty_count = 0
+            self._last_save = time.monotonic()
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            if warnings is not None:
+                warnings.append(f"Could not save manifest {self.path}: {_format_errno(exc)}")
 
 
 def get_part_path(dest_path: Path) -> Path:
@@ -1836,7 +1884,7 @@ def verify_prefix_match(
 ) -> bool:
     """Verify that the first `length` bytes of candidate match src.
 
-    Compares 100% of bytes for lengths <= 3 MB, and head + middle + tail 1 MB windows
+    Compares 100% of bytes for lengths <= 192 KB, and head + middle + tail 64 KB windows
     for larger files so resuming multi-GB footage stays fast while detecting mismatches
     or torn writes at the interruption point.
     """
@@ -1894,7 +1942,7 @@ def files_are_identical(
 @dataclass
 class TransferResolution:
     dest_path: Path
-    action: str  # 'copy', 'skip', 'rename', 'resume', 'force'
+    action: TransferAction
     resume_offset: int = 0
     promote_existing: bool = False  # True when resuming a truncated file sitting at dest_path
     renamed: bool = False
@@ -1922,7 +1970,7 @@ def resolve_destination_path(
         candidate = dest_dir / src.name
         return TransferResolution(
             dest_path=candidate,
-            action="force",
+            action=TransferAction.FORCE,
             resume_offset=0,
             overwrites=candidate.exists() or get_part_path(candidate).exists(),
         )
@@ -1937,7 +1985,7 @@ def resolve_destination_path(
         cand_size = _safe_file_size(candidate)
         if cand_size is not None:
             if files_are_identical(src, candidate, size_a=actual_src_size, size_b=cand_size):
-                return TransferResolution(dest_path=candidate, action="skip", renamed=is_renamed)
+                return TransferResolution(dest_path=candidate, action=TransferAction.SKIP, renamed=is_renamed)
 
             # Check if candidate is a truncated/partial copy of src (e.g. from an interrupted non-.part copy)
             if 0 < cand_size < actual_src_size and verify_prefix_match(
@@ -1949,7 +1997,7 @@ def resolve_destination_path(
             ):
                 return TransferResolution(
                     dest_path=candidate,
-                    action="resume",
+                    action=TransferAction.RESUME,
                     resume_offset=cand_size,
                     promote_existing=True,
                     renamed=is_renamed,
@@ -1967,7 +2015,7 @@ def resolve_destination_path(
         ):
             return TransferResolution(
                 dest_path=candidate,
-                action="resume",
+                action=TransferAction.RESUME,
                 resume_offset=part_size,
                 promote_existing=False,
                 renamed=is_renamed,
@@ -1975,7 +2023,7 @@ def resolve_destination_path(
 
         return TransferResolution(
             dest_path=candidate,
-            action="rename" if is_renamed else "copy",
+            action=TransferAction.RENAME if is_renamed else TransferAction.COPY,
             resume_offset=0,
             renamed=is_renamed,
         )
@@ -2133,6 +2181,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Force copy all files from scratch, overwriting existing files and ignoring partial transfers.",
     )
+    verify_group = parser.add_mutually_exclusive_group()
+    verify_group.add_argument(
+        "--verify",
+        action="store_true",
+        help="Verify all files are completely transferred (presence, exact size, no .part files) and exit.",
+    )
+    verify_group.add_argument(
+        "--verify-full",
+        action="store_true",
+        help="Verify all transferred files with full BLAKE2b checksums and exit.",
+    )
     filter_group = parser.add_mutually_exclusive_group()
     filter_group.add_argument(
         "--videos-only",
@@ -2146,7 +2205,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--date-priority",
-        choices=("auto", "filename", "metadata", "earliest"),
+        type=DatePriority,
+        choices=tuple(DatePriority),
         default=None,
         help=(
             "Override date_priority from config: 'auto', 'filename', 'metadata', or 'earliest'."
@@ -2154,7 +2214,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--sort",
-        choices=("smallest", "largest", "date", "default"),
+        type=SortOrder,
+        choices=tuple(SortOrder),
         default=None,
         help=(
             "Transfer order for media bundles (primary + sidecars), overriding sort_order from config "
@@ -2233,6 +2294,10 @@ class PlannedTransfer:
     is_primary: bool
     shoot_dt: datetime
     date_source: str
+    type_key: str = ""
+    src_mtime_ns: int = 0
+    manifest_dest: Path | None = None
+    manifest_blake2b: str | None = None
 
 
 def format_bytes(num_bytes: float) -> str:
@@ -2341,11 +2406,11 @@ def copy_file_with_progress(
     on_chunk: Callable[[int], None],
     resume_offset: int = 0,
     promote_existing: bool = False,
-) -> None:
-    """Copy src to dst via an atomic .part staging file with byte-level resume support.
+) -> str:
+    """Copy src to dst via an atomic .part staging file with byte-level resume and inline BLAKE2b hashing.
 
     If interrupted (e.g. Ctrl+C or disconnected drive), the partial .part file is kept
-    so a subsequent run resumes from the last written byte.
+    so a subsequent run resumes from the last written byte. Returns the full-file BLAKE2b hex digest.
     """
     chunk_size = 1024 * 1024
     part_path = get_part_path(dst)
@@ -2373,6 +2438,16 @@ def copy_file_with_progress(
     try:
         if resume_offset > 0 and resume_offset >= src_size and part_path.exists():
             # Already fully copied into .part prior to atomic rename
+            try:
+                digest = hash_file_blake2b(part_path, max_bytes=src_size)
+            except OSError as exc:
+                raise _os_error(
+                    "hashing resumed staging file",
+                    exc,
+                    src=src,
+                    dst=dst,
+                    staging=part_path,
+                ) from exc
             _preserve_file_metadata(src, part_path)
             if dst.exists():
                 _make_writable(dst)
@@ -2386,11 +2461,31 @@ def copy_file_with_progress(
                     dst=dst,
                     staging=part_path,
                 ) from exc
-            return
+            return digest
 
         is_resuming = resume_offset > 0 and part_path.exists()
         open_mode = "r+b" if is_resuming else "wb"
         bytes_written = resume_offset if is_resuming else 0
+        hasher = hashlib.blake2b()
+
+        if is_resuming:
+            try:
+                with part_path.open("rb") as fprev:
+                    rem = resume_offset
+                    while rem > 0:
+                        prev_buf = fprev.read(min(chunk_size, rem))
+                        if not prev_buf:
+                            break
+                        hasher.update(prev_buf)
+                        rem -= len(prev_buf)
+            except OSError as exc:
+                raise _os_error(
+                    f"hashing existing staging prefix ({format_bytes(resume_offset)})",
+                    exc,
+                    src=src,
+                    dst=dst,
+                    staging=part_path,
+                ) from exc
 
         try:
             fsrc = src.open("rb")
@@ -2446,6 +2541,7 @@ def copy_file_with_progress(
                         ) from exc
                     if not buf:
                         break
+                    hasher.update(buf)
                     try:
                         fdst.write(buf)
                     except OSError as exc:
@@ -2472,6 +2568,7 @@ def copy_file_with_progress(
                 dst=dst,
                 staging=part_path,
             ) from exc
+        return hasher.hexdigest()
     except BaseException:
         # Keep non-empty .part files so the next run can resume; remove empty 0-byte .part files
         with contextlib.suppress(OSError):
@@ -2487,7 +2584,7 @@ def move_file_with_progress(
     on_chunk: Callable[[int], None],
     resume_offset: int = 0,
     promote_existing: bool = False,
-) -> None:
+) -> str | None:
     """Move src to dst, falling back to resumable atomic copy + delete across devices."""
     if resume_offset == 0 and not promote_existing:
         try:
@@ -2497,8 +2594,8 @@ def move_file_with_progress(
                 raise _os_error("moving file to destination", exc, src=src, dst=dst) from exc
         else:
             on_chunk(size)
-            return
-    copy_file_with_progress(
+            return None
+    digest = copy_file_with_progress(
         src,
         dst,
         on_chunk,
@@ -2518,6 +2615,7 @@ def move_file_with_progress(
                 "removed (it may be read-only, locked with uchg, or on a read-only volume)."
             ),
         ) from exc
+    return digest
 
 
 def _format_ext_breakdown(
@@ -2708,25 +2806,43 @@ class TransferUI:
         )
 
     def add_completed(self, status: str, name: str, rel_dest: Path, extra: str = "") -> None:
-        if status == "skip":
+        issue_labels: dict[str, str] = {
+            VerifyIssueKind.MISSING: "MISS  ",
+            VerifyIssueKind.PARTIAL: "PART  ",
+            VerifyIssueKind.SIZE: "SIZE  ",
+            VerifyIssueKind.CORRUPT: "CORRPT",
+        }
+        if status == TransferAction.SKIP:
             icon = self.theme.dim("·")
             tag = self.theme.dim("SKIP  ")
             line = f" {icon} {tag} {self.theme.dim(name)} {self.theme.dim('->')} {self.theme.dim(str(rel_dest))}"
             if extra:
                 line += f" {self.theme.dim(extra)}"
-        elif status == "resume":
+        elif status == "ok":
+            icon = self.theme.green("✓")
+            tag = self.theme.green("OK    ")
+            line = f" {icon} {tag} {name} {self.theme.dim('->')} {rel_dest}"
+            if extra:
+                line += f" {self.theme.dim(extra)}"
+        elif status in issue_labels:
+            icon = self.theme.red("✗")
+            tag = self.theme.red(issue_labels[status])
+            line = f" {icon} {tag} {name} {self.theme.dim('->')} {rel_dest}"
+            if extra:
+                line += f" {self.theme.red(extra)}"
+        elif status == TransferAction.RESUME:
             icon = self.theme.cyan("✓")
             tag = self.theme.cyan("RESUME")
             line = f" {icon} {tag} {name} {self.theme.dim('->')} {rel_dest}"
             if extra:
                 line += f" {self.theme.cyan(extra)}"
-        elif status == "force":
+        elif status == TransferAction.FORCE:
             icon = self.theme.yellow("✓")
             tag = self.theme.yellow("FORCE ")
             line = f" {icon} {tag} {name} {self.theme.dim('->')} {rel_dest}"
             if extra:
                 line += f" {self.theme.yellow(extra)}"
-        elif status == "rename":
+        elif status == TransferAction.RENAME:
             icon = self.theme.yellow("✓")
             tag = self.theme.yellow(f"{self.op_verb}*")
             line = f" {icon} {tag:<6} {name} {self.theme.dim('->')} {rel_dest}"
@@ -2824,7 +2940,12 @@ class TransferUI:
         cols = max(50, term.columns)
         inner_width = cols - 3
 
-        title_text = " Moving Files " if self.op_verb == "MOVE" else " Copying Files "
+        if self.op_verb == "MOVE":
+            title_text = " Moving Files "
+        elif self.op_verb == "VERIFY":
+            title_text = " Verifying Files "
+        else:
+            title_text = " Copying Files "
         top_fill = max(0, cols - len(title_text) - 4)
         top_border = self.theme.dim("┌─") + self.theme.bold(title_text) + self.theme.dim("─" * top_fill + "┐")
         bottom_border = self.theme.dim("└" + "─" * max(0, cols - 3) + "┘")
@@ -2905,12 +3026,74 @@ def handle_init_config(args: argparse.Namespace, project_dir: Path, theme: Theme
     return 0
 
 
+def _safe_stat_size_mtime(path: Path) -> tuple[int, int] | None:
+    """Return (st_size, st_mtime_ns) for path, or None if unreadable."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return st.st_size, st.st_mtime_ns
+
+
+def _match_primary_manifest(
+    src: Path,
+    manifest: TransferManifest | None,
+    project_dir: Path,
+    type_cfg: MediaTypeConfig,
+    date_priority: DatePriority,
+) -> tuple[ManifestEntry, Path, datetime] | None:
+    """Return (entry, dest_path, shoot_dt) when a primary file matches a valid manifest record."""
+    if manifest is None:
+        return None
+    entry = manifest.get(src)
+    if entry is None or entry.type_key != type_cfg.key or entry.date_priority != date_priority:
+        return None
+    src_stat = _safe_stat_size_mtime(src)
+    if src_stat is None or src_stat != (entry.src_size, entry.src_mtime_ns):
+        return None
+    try:
+        shoot_dt = datetime.strptime(entry.shoot_date, "%Y-%m-%d")
+    except ValueError:
+        return None
+    dest_path = project_dir / Path(entry.dest_rel)
+    dest_size = _safe_file_size(dest_path)
+    if dest_size != entry.src_size:
+        return None
+    expected_dir = format_destination_dir(project_dir, type_cfg, src, shoot_dt)
+    if dest_path.parent != expected_dir:
+        return None
+    return entry, dest_path, shoot_dt
+
+
+def _match_sidecar_manifest(
+    src: Path,
+    manifest: TransferManifest | None,
+    project_dir: Path,
+    dest_dir: Path,
+) -> tuple[ManifestEntry, Path] | None:
+    """Return (entry, dest_path) when a sidecar file matches a valid manifest record in dest_dir."""
+    if manifest is None:
+        return None
+    entry = manifest.get(src)
+    if entry is None:
+        return None
+    src_stat = _safe_stat_size_mtime(src)
+    if src_stat is None or src_stat != (entry.src_size, entry.src_mtime_ns):
+        return None
+    dest_path = project_dir / Path(entry.dest_rel)
+    if dest_path.parent != dest_dir:
+        return None
+    if _safe_file_size(dest_path) != entry.src_size:
+        return None
+    return entry, dest_path
+
+
 def collect_planned_bundles(
     valid_sources: Sequence[Path],
     project_dir: Path,
     dest_roots: Sequence[Path],
     config: ImportConfig,
-    date_priority: str,
+    date_priority: DatePriority,
     recursive: bool,
     include_videos: bool,
     include_photos: bool,
@@ -2918,6 +3101,8 @@ def collect_planned_bundles(
     theme: Theme,
     use_spinner: bool,
     warnings: list[str] | None = None,
+    manifest: TransferManifest | None = None,
+    use_manifest_cache: bool = True,
 ) -> list[list[PlannedTransfer]]:
     """Crawl source folders, pair sidecars via DirectorySidecarIndex, and build transfer bundles."""
     all_videos: list[Path] = []
@@ -2926,29 +3111,46 @@ def collect_planned_bundles(
     bundles: list[list[PlannedTransfer]] = []
     seen_files: set[Path] = set()
     sidecar_index = DirectorySidecarIndex()
+    active_manifest = manifest if use_manifest_cache else None
 
     def add_bundle(
         primary: Path,
         sidecars: list[Path],
         dest_dir: Path,
-        primary_category: str,
+        type_cfg: MediaTypeConfig,
         shoot_dt: datetime,
         date_source: str,
+        primary_hit: tuple[ManifestEntry, Path] | None = None,
     ) -> None:
         bundle_items: list[PlannedTransfer] = []
         for idx, fpath in enumerate([primary, *sidecars]):
             seen_files.add(fpath)
-            fsize = _safe_file_size(fpath) or 0
+            st_pair = _safe_stat_size_mtime(fpath)
+            fsize, fmtime_ns = st_pair if st_pair is not None else (0, 0)
+            m_dest: Path | None = None
+            m_hash: str | None = None
+            if idx == 0 and primary_hit is not None:
+                m_entry, m_dest = primary_hit
+                m_hash = m_entry.blake2b
+            elif idx > 0 and active_manifest is not None:
+                sc_hit = _match_sidecar_manifest(fpath, active_manifest, project_dir, dest_dir)
+                if sc_hit is not None:
+                    sc_entry, m_dest = sc_hit
+                    m_hash = sc_entry.blake2b
             bundle_items.append(
                 PlannedTransfer(
                     src=fpath,
                     dest_dir=dest_dir,
-                    category=primary_category if idx == 0 else "Metadata",
+                    category=type_cfg.label if idx == 0 else "Metadata",
                     ext=fpath.suffix.lstrip(".").upper() or "FILE",
                     size=fsize,
                     is_primary=(idx == 0),
                     shoot_dt=shoot_dt,
                     date_source=date_source,
+                    type_key=type_cfg.key,
+                    src_mtime_ns=fmtime_ns,
+                    manifest_dest=m_dest,
+                    manifest_blake2b=m_hash,
                 )
             )
         if bundle_items:
@@ -3044,11 +3246,24 @@ def collect_planned_bundles(
                 for s in sidecar_index.find_video_sidecars(video, sibling_photo_stems, all_video_sidecar_exts)
                 if s not in seen_files
             ]
-            shoot_dt, date_source = get_video_shoot_date(video, sidecars, date_priority=date_priority)
             is_360 = is_insta360_video(video, sidecars, video_360_cfg=config.video_360)
             type_cfg = config.video_360 if is_360 else config.video
+            hit = _match_primary_manifest(video, active_manifest, project_dir, type_cfg, date_priority)
+            if hit is not None:
+                m_entry, m_dest, shoot_dt = hit
+                add_bundle(
+                    video,
+                    sidecars,
+                    m_dest.parent,
+                    type_cfg,
+                    shoot_dt,
+                    m_entry.date_source,
+                    primary_hit=(m_entry, m_dest),
+                )
+                continue
+            shoot_dt, date_source = get_video_shoot_date(video, sidecars, date_priority=date_priority)
             dest_dir = format_destination_dir(project_dir, type_cfg, video, shoot_dt)
-            add_bundle(video, sidecars, dest_dir, type_cfg.label, shoot_dt, date_source)
+            add_bundle(video, sidecars, dest_dir, type_cfg, shoot_dt, date_source)
 
         # 2. Photos
         for photo in all_photos:
@@ -3066,9 +3281,22 @@ def collect_planned_bundles(
                 for s in sidecar_index.find_photo_sidecars(photo, config.photo.sidecar_extensions)
                 if s not in seen_files
             ]
+            hit = _match_primary_manifest(photo, active_manifest, project_dir, config.photo, date_priority)
+            if hit is not None:
+                m_entry, m_dest, shoot_dt = hit
+                add_bundle(
+                    photo,
+                    sidecars,
+                    m_dest.parent,
+                    config.photo,
+                    shoot_dt,
+                    m_entry.date_source,
+                    primary_hit=(m_entry, m_dest),
+                )
+                continue
             shoot_dt, date_source = get_photo_shoot_date(photo, sidecars, date_priority=date_priority)
             dest_dir = format_destination_dir(project_dir, config.photo, photo, shoot_dt)
-            add_bundle(photo, sidecars, dest_dir, config.photo.label, shoot_dt, date_source)
+            add_bundle(photo, sidecars, dest_dir, config.photo, shoot_dt, date_source)
 
         # 3. Custom extra types defined in import_media.toml
         for extra_cfg in config.extra_types:
@@ -3087,8 +3315,21 @@ def collect_planned_bundles(
                     for s in sidecar_index.find_photo_sidecars(fpath, extra_cfg.sidecar_extensions)
                     if s not in seen_files
                 ]
+                hit = _match_primary_manifest(fpath, active_manifest, project_dir, extra_cfg, date_priority)
+                if hit is not None:
+                    m_entry, m_dest, shoot_dt = hit
+                    add_bundle(
+                        fpath,
+                        sidecars,
+                        m_dest.parent,
+                        extra_cfg,
+                        shoot_dt,
+                        m_entry.date_source,
+                        primary_hit=(m_entry, m_dest),
+                    )
+                    continue
                 filename_date = extract_date_from_filename(fpath)
-                if date_priority == "filename" and filename_date is not None:
+                if date_priority is DatePriority.FILENAME and filename_date is not None:
                     shoot_dt, date_source = filename_date
                 else:
                     embedded = extract_date_from_xml(sidecars) or extract_date_from_external_tools(fpath)
@@ -3099,18 +3340,18 @@ def collect_planned_bundles(
                         filename_date=filename_date,
                     )
                 dest_dir = format_destination_dir(project_dir, extra_cfg, fpath, shoot_dt)
-                add_bundle(fpath, sidecars, dest_dir, extra_cfg.label, shoot_dt, date_source)
+                add_bundle(fpath, sidecars, dest_dir, extra_cfg, shoot_dt, date_source)
 
     return bundles
 
 
-def sort_bundles(bundles: list[list[PlannedTransfer]], sort_order: str) -> list[PlannedTransfer]:
+def sort_bundles(bundles: list[list[PlannedTransfer]], sort_order: SortOrder) -> list[PlannedTransfer]:
     """Order transfer bundles according to sort_order and flatten into a transfer plan."""
-    if sort_order == "smallest":
+    if sort_order is SortOrder.SMALLEST:
         bundles.sort(key=lambda b: (sum(item.size for item in b), b[0].src.name.lower()))
-    elif sort_order == "largest":
+    elif sort_order is SortOrder.LARGEST:
         bundles.sort(key=lambda b: (-sum(item.size for item in b), b[0].src.name.lower()))
-    elif sort_order == "date":
+    elif sort_order is SortOrder.DATE:
         bundles.sort(key=lambda b: (b[0].shoot_dt.replace(tzinfo=None), b[0].src.name.lower()))
     return [item for bundle in bundles for item in bundle]
 
@@ -3122,9 +3363,15 @@ def print_header(
     verbose: bool,
     dry_run: bool,
     force: bool,
+    verify_mode: VerifyMode | None = None,
+    manifest: TransferManifest | None = None,
 ) -> None:
-    """Print the script title, project/config paths, and (when verbose) destination paths."""
+    """Print the script title, project/config paths, manifest info, and (when verbose) destination paths."""
     mode_tags: list[str] = []
+    if verify_mode is VerifyMode.FAST:
+        mode_tags.append(theme.cyan("[VERIFY]"))
+    elif verify_mode is VerifyMode.FULL:
+        mode_tags.append(theme.cyan("[VERIFY FULL]"))
     if dry_run:
         mode_tags.append(theme.yellow("[DRY RUN]"))
     if force:
@@ -3142,6 +3389,13 @@ def print_header(
     else:
         header_rows.append(("Config:", "defaults"))
 
+    if manifest is not None and (verify_mode is not None or verbose):
+        if manifest.loaded_from_disk:
+            count = len(manifest.entries)
+            header_rows.append(("Manifest:", f"{MANIFEST_FILENAME} ({count} {'entry' if count == 1 else 'entries'})"))
+        else:
+            header_rows.append(("Manifest:", "none"))
+
     if verbose:
         for type_cfg in config.all_types:
             dest_base = project_dir / Path(type_cfg.destination)
@@ -3155,6 +3409,66 @@ def print_header(
     print()
 
 
+@dataclass
+class VerifyTarget:
+    src: Path
+    dest_path: Path
+    category: str
+    ext: str
+    expected_size: int
+    expected_blake2b: str | None = None
+    from_manifest: bool = False
+    source_available: bool = True
+
+
+@dataclass
+class VerifyIssue:
+    kind: VerifyIssueKind
+    src: Path
+    dest_path: Path
+    detail: str
+
+
+@dataclass
+class VerifyStats:
+    ok_count: int = 0
+    ok_by_cat: Counter[str] = field(default_factory=Counter)
+    issue_by_cat: Counter[str] = field(default_factory=Counter)
+    done_ext_by_cat: dict[str, Counter[str]] = field(default_factory=dict)
+    issues: list[VerifyIssue] = field(default_factory=list)
+
+
+def _rel_display(path: Path, project_dir: Path) -> Path:
+    try:
+        return path.relative_to(project_dir)
+    except ValueError:
+        return path
+
+
+def _make_manifest_entry(
+    item: PlannedTransfer,
+    dest_path: Path,
+    project_dir: Path,
+    date_priority: DatePriority,
+    blake2b_digest: str | None,
+) -> ManifestEntry:
+    rel_dest = _rel_display(dest_path, project_dir)
+    return ManifestEntry(
+        src_path=str(item.src),
+        src_size=item.size,
+        src_mtime_ns=item.src_mtime_ns,
+        dest_rel=rel_dest.as_posix(),
+        blake2b=blake2b_digest,
+        type_key=item.type_key,
+        category=item.category,
+        ext=item.ext,
+        shoot_date=item.shoot_dt.strftime("%Y-%m-%d"),
+        date_source=item.date_source,
+        date_priority=date_priority.value,
+        is_primary=item.is_primary,
+    )
+
+
 def execute_plan(
     plan: Sequence[PlannedTransfer],
     project_dir: Path,
@@ -3162,16 +3476,372 @@ def execute_plan(
     planned_bytes_by_cat: dict[str, Counter[str]],
     cat_order: Sequence[str],
     args: argparse.Namespace,
+    date_priority: DatePriority,
     verbose: bool,
     scroll_lines: int,
     theme: Theme,
     use_live_ui: bool,
-) -> tuple[TransferStats, float]:
-    """Execute all planned transfers with live progress reporting and return stats + elapsed time."""
+    manifest: TransferManifest | None = None,
+    warnings: list[str] | None = None,
+) -> tuple[TransferStats, float, list[VerifyTarget]]:
+    """Execute all planned transfers with live progress reporting and return stats, elapsed time, and verify targets."""
     total_files = len(plan)
     total_bytes = sum(item.size for item in plan)
     op_verb = "MOVE" if args.move else "COPY"
     stats = TransferStats()
+    verify_targets: list[VerifyTarget] = []
+    start_time = time.monotonic()
+
+    try:
+        with TransferUI(
+            theme=theme,
+            total_files=total_files,
+            total_bytes=total_bytes,
+            live=use_live_ui,
+            op_verb=op_verb,
+            planned_by_cat=planned_by_cat,
+            planned_bytes_by_cat=planned_bytes_by_cat,
+            category_order=cat_order,
+            max_scroll_lines=scroll_lines,
+        ) as ui:
+            for item in plan:
+                try:
+                    # Fast path: verified manifest hit skips disk reads when not forcing
+                    if not args.force and item.manifest_dest is not None:
+                        dest_path = item.manifest_dest
+                        rel_dest = _rel_display(dest_path, project_dir)
+                        if not args.dry_run:
+                            stray_part = get_part_path(dest_path)
+                            if stray_part.exists():
+                                with contextlib.suppress(OSError):
+                                    stray_part.unlink()
+                        stats.skipped_count += 1
+                        stats.skipped_by_cat[item.category] += 1
+                        stats.done_ext_by_cat.setdefault(item.category, Counter())[item.ext] += 1
+                        ui.mark_file_done(item.category, item.ext)
+                        ui.advance_bytes(item.size, category=item.category, transferred=False)
+                        skip_note = "(verified in manifest)" if verbose else "(already exists)"
+                        ui.add_completed("skip", item.src.name, rel_dest, skip_note)
+                        verify_targets.append(
+                            VerifyTarget(
+                                src=item.src,
+                                dest_path=dest_path,
+                                category=item.category,
+                                ext=item.ext,
+                                expected_size=item.size,
+                                expected_blake2b=item.manifest_blake2b,
+                                from_manifest=True,
+                                source_available=True,
+                            )
+                        )
+                        continue
+
+                    try:
+                        res = resolve_destination_path(item.src, item.dest_dir, force=args.force, src_size=item.size)
+                    except OSError as exc:
+                        raise _os_error(
+                            "checking destination path",
+                            exc,
+                            src=item.src,
+                            dst=item.dest_dir / item.src.name,
+                        ) from exc
+
+                    dest_path = res.dest_path
+                    action = res.action
+                    rel_dest = _rel_display(dest_path, project_dir)
+
+                    if action is TransferAction.SKIP:
+                        if not args.dry_run:
+                            stray_part = get_part_path(dest_path)
+                            if stray_part.exists():
+                                with contextlib.suppress(OSError):
+                                    stray_part.unlink()
+                            if manifest is not None:
+                                prev_entry = manifest.get(item.src)
+                                prev_hash = (
+                                    prev_entry.blake2b
+                                    if (
+                                        prev_entry is not None
+                                        and prev_entry.src_size == item.size
+                                        and prev_entry.src_mtime_ns == item.src_mtime_ns
+                                        and prev_entry.dest_rel == rel_dest.as_posix()
+                                    )
+                                    else None
+                                )
+                                manifest.record(
+                                    _make_manifest_entry(item, dest_path, project_dir, date_priority, prev_hash)
+                                )
+                        else:
+                            prev_hash = None
+                        stats.skipped_count += 1
+                        stats.skipped_by_cat[item.category] += 1
+                        stats.done_ext_by_cat.setdefault(item.category, Counter())[item.ext] += 1
+                        ui.mark_file_done(item.category, item.ext)
+                        ui.advance_bytes(item.size, category=item.category, transferred=False)
+                        ui.add_completed("skip", item.src.name, rel_dest, "(already exists)")
+                        verify_targets.append(
+                            VerifyTarget(
+                                src=item.src,
+                                dest_path=dest_path,
+                                category=item.category,
+                                ext=item.ext,
+                                expected_size=item.size,
+                                expected_blake2b=prev_hash if not args.dry_run else None,
+                                from_manifest=bool(prev_hash) if not args.dry_run else False,
+                                source_available=True,
+                            )
+                        )
+                        continue
+
+                    extra_parts: list[str] = []
+                    if verbose and item.is_primary:
+                        extra_parts.append(f"[{item.shoot_dt.strftime('%Y-%m-%d')} via {item.date_source}]")
+                    if action is TransferAction.RESUME:
+                        extra_parts.append(f"(resumed from {format_bytes(res.resume_offset)})")
+                    if action is TransferAction.FORCE and res.overwrites:
+                        extra_parts.append("(overwritten)")
+                    if res.renamed:
+                        extra_parts.append("(renamed)")
+                        stats.renamed_count += 1
+                    extra_str = " ".join(extra_parts)
+
+                    if args.dry_run:
+                        stats.copied_count += 1
+                        if action is TransferAction.RESUME:
+                            stats.resumed_count += 1
+                        stats.copied_by_cat[item.category] += 1
+                        stats.done_ext_by_cat.setdefault(item.category, Counter())[item.ext] += 1
+                        ui.mark_file_done(item.category, item.ext)
+                        ui.advance_bytes(item.size, category=item.category, transferred=True)
+                        ui.add_completed(action, item.src.name, rel_dest, extra_str)
+                        continue
+
+                    try:
+                        item.dest_dir.mkdir(parents=True, exist_ok=True)
+                    except OSError as exc:
+                        raise _os_error(
+                            "creating destination folder",
+                            exc,
+                            src=item.src,
+                            dst=item.dest_dir,
+                        ) from exc
+
+                    file_done = res.resume_offset
+                    if res.resume_offset > 0:
+                        ui.advance_bytes(res.resume_offset, category=item.category, transferred=False)
+
+                    active_verb = (
+                        "RESUME"
+                        if action is TransferAction.RESUME
+                        else ("FORCE" if action is TransferAction.FORCE else op_verb)
+                    )
+                    ui.set_active(item.src.name, rel_dest, file_done, item.size, verb=active_verb)
+                    ui.render(force=True)
+
+                    def on_chunk(
+                        nbytes: int,
+                        fname: str = item.src.name,
+                        rdest: Path = rel_dest,
+                        fsize: int = item.size,
+                        verb: str = active_verb,
+                        cat: str = item.category,
+                    ) -> None:
+                        nonlocal file_done
+                        file_done += nbytes
+                        ui.advance_bytes(nbytes, category=cat, transferred=True)
+                        ui.set_active(fname, rdest, file_done, fsize, verb=verb)
+                        ui.render()
+
+                    digest: str | None
+                    if args.move:
+                        digest = move_file_with_progress(
+                            item.src,
+                            dest_path,
+                            item.size,
+                            on_chunk,
+                            resume_offset=res.resume_offset,
+                            promote_existing=res.promote_existing,
+                        )
+                    else:
+                        digest = copy_file_with_progress(
+                            item.src,
+                            dest_path,
+                            on_chunk,
+                            resume_offset=res.resume_offset,
+                            promote_existing=res.promote_existing,
+                        )
+
+                    if manifest is not None:
+                        manifest.record(_make_manifest_entry(item, dest_path, project_dir, date_priority, digest))
+                    verify_targets.append(
+                        VerifyTarget(
+                            src=item.src,
+                            dest_path=dest_path,
+                            category=item.category,
+                            ext=item.ext,
+                            expected_size=item.size,
+                            expected_blake2b=digest,
+                            from_manifest=digest is not None,
+                            source_available=not args.move,
+                        )
+                    )
+                except ImportMediaError as exc:
+                    exc.completed_files = stats.copied_count
+                    raise
+
+                stats.copied_count += 1
+                if action is TransferAction.RESUME:
+                    stats.resumed_count += 1
+                stats.copied_by_cat[item.category] += 1
+                stats.done_ext_by_cat.setdefault(item.category, Counter())[item.ext] += 1
+                ui.mark_file_done(item.category, item.ext)
+                ui.add_completed(action, item.src.name, rel_dest, extra_str)
+    finally:
+        if manifest is not None and not args.dry_run:
+            manifest.save(warnings=warnings)
+
+    return stats, time.monotonic() - start_time, verify_targets
+
+
+def build_verify_targets_from_plan(
+    plan: Sequence[PlannedTransfer],
+    project_dir: Path,
+    manifest: TransferManifest | None,
+) -> list[VerifyTarget]:
+    """Resolve each planned source file to its expected destination path for verification."""
+    targets: list[VerifyTarget] = []
+    for item in plan:
+        if item.manifest_dest is not None:
+            targets.append(
+                VerifyTarget(
+                    src=item.src,
+                    dest_path=item.manifest_dest,
+                    category=item.category,
+                    ext=item.ext,
+                    expected_size=item.size,
+                    expected_blake2b=item.manifest_blake2b,
+                    from_manifest=True,
+                    source_available=True,
+                )
+            )
+            continue
+
+        entry = manifest.get(item.src) if manifest is not None else None
+        if (
+            entry is not None
+            and entry.src_size == item.size
+            and entry.src_mtime_ns == item.src_mtime_ns
+            and (project_dir / Path(entry.dest_rel)).parent == item.dest_dir
+        ):
+            targets.append(
+                VerifyTarget(
+                    src=item.src,
+                    dest_path=project_dir / Path(entry.dest_rel),
+                    category=item.category,
+                    ext=item.ext,
+                    expected_size=item.size,
+                    expected_blake2b=entry.blake2b,
+                    from_manifest=True,
+                    source_available=True,
+                )
+            )
+            continue
+
+        try:
+            res = resolve_destination_path(item.src, item.dest_dir, force=False, src_size=item.size)
+        except OSError as exc:
+            raise _os_error(
+                "checking destination path",
+                exc,
+                src=item.src,
+                dst=item.dest_dir / item.src.name,
+            ) from exc
+        targets.append(
+            VerifyTarget(
+                src=item.src,
+                dest_path=res.dest_path,
+                category=item.category,
+                ext=item.ext,
+                expected_size=item.size,
+                expected_blake2b=None,
+                from_manifest=False,
+                source_available=True,
+            )
+        )
+    return targets
+
+
+def build_verify_targets_from_manifest(
+    manifest: TransferManifest,
+    project_dir: Path,
+    *,
+    include_videos: bool,
+    include_photos: bool,
+    include_extras: bool,
+) -> list[VerifyTarget]:
+    """Build verification targets directly from manifest entries (when no source folders are passed)."""
+    targets: list[VerifyTarget] = []
+    for entry in manifest.entries.values():
+        if entry.type_key in {"video", "video_360"} and not include_videos:
+            continue
+        if entry.type_key == "photo" and not include_photos:
+            continue
+        if entry.type_key not in {"video", "video_360", "photo", ""} and not include_extras:
+            continue
+        src_path = Path(entry.src_path)
+        targets.append(
+            VerifyTarget(
+                src=src_path,
+                dest_path=project_dir / Path(entry.dest_rel),
+                category=entry.category,
+                ext=entry.ext,
+                expected_size=entry.src_size,
+                expected_blake2b=entry.blake2b,
+                from_manifest=True,
+                source_available=src_path.is_file(),
+            )
+        )
+    targets.sort(key=lambda t: (t.expected_size, t.src.name.lower()))
+    return targets
+
+
+def _find_orphaned_part_files(dest_roots: Sequence[Path], known_parts: set[Path]) -> list[Path]:
+    """Find any stray .*.part files under project destination folders not already accounted for."""
+    orphans: list[Path] = []
+    for root in dest_roots:
+        if not root.is_dir():
+            continue
+        for dirpath, _dirs, files in os.walk(root, followlinks=False):
+            for fname in sorted(files):
+                if fname.startswith(".") and fname.endswith(".part"):
+                    part_p = Path(dirpath) / fname
+                    if part_p not in known_parts:
+                        orphans.append(part_p)
+    return orphans
+
+
+def execute_verification(
+    targets: Sequence[VerifyTarget],
+    project_dir: Path,
+    dest_roots: Sequence[Path],
+    cat_order: Sequence[str],
+    mode: VerifyMode,
+    verbose: bool,
+    scroll_lines: int,
+    theme: Theme,
+    use_live_ui: bool,
+) -> tuple[VerifyStats, dict[str, Counter[str]], dict[str, Counter[str]], float]:
+    """Verify transferred files (VerifyMode.FAST for presence/size/parts, VerifyMode.FULL for BLAKE2b checksums)."""
+    planned_by_cat: dict[str, Counter[str]] = {}
+    planned_bytes_by_cat: dict[str, Counter[str]] = {}
+    for target in targets:
+        planned_by_cat.setdefault(target.category, Counter())[target.ext] += 1
+        planned_bytes_by_cat.setdefault(target.category, Counter())[target.ext] += target.expected_size
+
+    total_files = len(targets)
+    total_bytes = sum(t.expected_size for t in targets)
+    stats = VerifyStats()
+    known_parts: set[Path] = set()
     start_time = time.monotonic()
 
     with TransferUI(
@@ -3179,130 +3849,179 @@ def execute_plan(
         total_files=total_files,
         total_bytes=total_bytes,
         live=use_live_ui,
-        op_verb=op_verb,
+        op_verb="VERIFY",
         planned_by_cat=planned_by_cat,
         planned_bytes_by_cat=planned_bytes_by_cat,
         category_order=cat_order,
         max_scroll_lines=scroll_lines,
     ) as ui:
-        for item in plan:
-            try:
-                try:
-                    res = resolve_destination_path(item.src, item.dest_dir, force=args.force, src_size=item.size)
-                except OSError as exc:
-                    raise _os_error(
-                        "checking destination path",
-                        exc,
-                        src=item.src,
-                        dst=item.dest_dir / item.src.name,
-                    ) from exc
+        for target in targets:
+            rel_dest = _rel_display(target.dest_path, project_dir)
+            part_path = get_part_path(target.dest_path)
+            known_parts.add(part_path)
 
-                dest_path = res.dest_path
-                action = res.action
-                try:
-                    rel_dest = dest_path.relative_to(project_dir)
-                except ValueError:
-                    rel_dest = dest_path
+            dest_size = _safe_file_size(target.dest_path)
+            part_size = _safe_file_size(part_path)
 
-                if action == "skip":
-                    if not args.dry_run:
-                        stray_part = get_part_path(dest_path)
-                        if stray_part.exists():
-                            with contextlib.suppress(OSError):
-                                stray_part.unlink()
-                    stats.skipped_count += 1
-                    stats.skipped_by_cat[item.category] += 1
-                    stats.done_ext_by_cat.setdefault(item.category, Counter())[item.ext] += 1
-                    ui.mark_file_done(item.category, item.ext)
-                    ui.advance_bytes(item.size, category=item.category, transferred=False)
-                    ui.add_completed("skip", item.src.name, rel_dest, "(already exists)")
-                    continue
-
-                extra_parts: list[str] = []
-                if verbose and item.is_primary:
-                    extra_parts.append(f"[{item.shoot_dt.strftime('%Y-%m-%d')} via {item.date_source}]")
-                if action == "resume":
-                    extra_parts.append(f"(resumed from {format_bytes(res.resume_offset)})")
-                if action == "force" and res.overwrites:
-                    extra_parts.append("(overwritten)")
-                if res.renamed:
-                    extra_parts.append("(renamed)")
-                    stats.renamed_count += 1
-                extra_str = " ".join(extra_parts)
-
-                if args.dry_run:
-                    stats.copied_count += 1
-                    if action == "resume":
-                        stats.resumed_count += 1
-                    stats.copied_by_cat[item.category] += 1
-                    stats.done_ext_by_cat.setdefault(item.category, Counter())[item.ext] += 1
-                    ui.mark_file_done(item.category, item.ext)
-                    ui.advance_bytes(item.size, category=item.category, transferred=True)
-                    ui.add_completed(action, item.src.name, rel_dest, extra_str)
-                    continue
-
-                try:
-                    item.dest_dir.mkdir(parents=True, exist_ok=True)
-                except OSError as exc:
-                    raise _os_error(
-                        "creating destination folder",
-                        exc,
-                        src=item.src,
-                        dst=item.dest_dir,
-                    ) from exc
-
-                file_done = res.resume_offset
-                if res.resume_offset > 0:
-                    ui.advance_bytes(res.resume_offset, category=item.category, transferred=False)
-
-                active_verb = "RESUME" if action == "resume" else ("FORCE" if action == "force" else op_verb)
-                ui.set_active(item.src.name, rel_dest, file_done, item.size, verb=active_verb)
-                ui.render(force=True)
-
-                def on_chunk(
-                    nbytes: int,
-                    fname: str = item.src.name,
-                    rdest: Path = rel_dest,
-                    fsize: int = item.size,
-                    verb: str = active_verb,
-                    cat: str = item.category,
-                ) -> None:
-                    nonlocal file_done
-                    file_done += nbytes
-                    ui.advance_bytes(nbytes, category=cat, transferred=True)
-                    ui.set_active(fname, rdest, file_done, fsize, verb=verb)
-                    ui.render()
-
-                if args.move:
-                    move_file_with_progress(
-                        item.src,
-                        dest_path,
-                        item.size,
-                        on_chunk,
-                        resume_offset=res.resume_offset,
-                        promote_existing=res.promote_existing,
-                    )
+            if dest_size is None:
+                if part_size is not None:
+                    detail = f"{format_bytes(part_size)} / {format_bytes(target.expected_size)} in .part"
+                    stats.issues.append(VerifyIssue(VerifyIssueKind.PARTIAL, target.src, target.dest_path, detail))
+                    stats.issue_by_cat[target.category] += 1
+                    ui.advance_bytes(target.expected_size, category=target.category, transferred=False)
+                    ui.add_completed(VerifyIssueKind.PARTIAL, target.src.name, rel_dest, f"({detail})")
                 else:
-                    copy_file_with_progress(
-                        item.src,
-                        dest_path,
-                        on_chunk,
-                        resume_offset=res.resume_offset,
-                        promote_existing=res.promote_existing,
-                    )
-            except ImportMediaError as exc:
-                exc.completed_files = stats.copied_count
-                raise
+                    detail = "file not found at destination"
+                    stats.issues.append(VerifyIssue(VerifyIssueKind.MISSING, target.src, target.dest_path, detail))
+                    stats.issue_by_cat[target.category] += 1
+                    ui.advance_bytes(target.expected_size, category=target.category, transferred=False)
+                    ui.add_completed(VerifyIssueKind.MISSING, target.src.name, rel_dest, f"({detail})")
+                continue
 
-            stats.copied_count += 1
-            if action == "resume":
-                stats.resumed_count += 1
-            stats.copied_by_cat[item.category] += 1
-            stats.done_ext_by_cat.setdefault(item.category, Counter())[item.ext] += 1
-            ui.mark_file_done(item.category, item.ext)
-            ui.add_completed(action, item.src.name, rel_dest, extra_str)
+            if dest_size != target.expected_size:
+                detail = f"expected {format_bytes(target.expected_size)}, got {format_bytes(dest_size)}"
+                stats.issues.append(VerifyIssue(VerifyIssueKind.SIZE, target.src, target.dest_path, detail))
+                stats.issue_by_cat[target.category] += 1
+                ui.advance_bytes(target.expected_size, category=target.category, transferred=False)
+                ui.add_completed(VerifyIssueKind.SIZE, target.src.name, rel_dest, f"({detail})")
+                continue
 
-    return stats, time.monotonic() - start_time
+            if mode is VerifyMode.FAST:
+                stats.ok_count += 1
+                stats.ok_by_cat[target.category] += 1
+                stats.done_ext_by_cat.setdefault(target.category, Counter())[target.ext] += 1
+                ui.mark_file_done(target.category, target.ext)
+                ui.advance_bytes(target.expected_size, category=target.category, transferred=False)
+                note = "(manifest)" if (verbose and target.from_manifest) else ("(size)" if verbose else "")
+                ui.add_completed("ok", target.src.name, rel_dest, note)
+                continue
+
+            # VerifyMode.FULL: 100% BLAKE2b verification
+            file_done = 0
+            ui.set_active(target.src.name, rel_dest, 0, target.expected_size, verb="VERIFY")
+            ui.render(force=True)
+
+            def on_chunk(
+                nbytes: int,
+                fname: str = target.src.name,
+                rdest: Path = rel_dest,
+                fsize: int = target.expected_size,
+                cat: str = target.category,
+            ) -> None:
+                nonlocal file_done
+                file_done += nbytes
+                ui.advance_bytes(nbytes, category=cat, transferred=True)
+                ui.set_active(fname, rdest, file_done, fsize, verb="VERIFY")
+                ui.render()
+
+            try:
+                actual_hash = hash_file_blake2b(target.dest_path, on_chunk=on_chunk)
+            except OSError as exc:
+                raise _os_error(
+                    "reading destination file during verification",
+                    exc,
+                    src=target.src,
+                    dst=target.dest_path,
+                ) from exc
+
+            expected_hash = target.expected_blake2b
+            method = "blake2b via manifest"
+            if expected_hash is None:
+                if target.source_available and target.src.is_file():
+                    try:
+                        expected_hash = hash_file_blake2b(target.src)
+                    except OSError as exc:
+                        raise _os_error(
+                            "reading source file during verification",
+                            exc,
+                            src=target.src,
+                            dst=target.dest_path,
+                        ) from exc
+                    method = "blake2b src vs dst"
+                else:
+                    expected_hash = actual_hash
+                    method = "readable; no stored hash"
+
+            if actual_hash != expected_hash:
+                detail = "blake2b mismatch"
+                stats.issues.append(VerifyIssue(VerifyIssueKind.CORRUPT, target.src, target.dest_path, detail))
+                stats.issue_by_cat[target.category] += 1
+                ui.add_completed(VerifyIssueKind.CORRUPT, target.src.name, rel_dest, f"({detail})")
+                continue
+
+            stats.ok_count += 1
+            stats.ok_by_cat[target.category] += 1
+            stats.done_ext_by_cat.setdefault(target.category, Counter())[target.ext] += 1
+            ui.mark_file_done(target.category, target.ext)
+            ui.add_completed("ok", target.src.name, rel_dest, f"({method})" if verbose else "")
+
+    for orphan in _find_orphaned_part_files(dest_roots, known_parts):
+        osize = _safe_file_size(orphan) or 0
+        stats.issues.append(
+            VerifyIssue(VerifyIssueKind.PARTIAL, orphan, orphan, f"orphaned .part file ({format_bytes(osize)})")
+        )
+
+    return stats, planned_by_cat, planned_bytes_by_cat, time.monotonic() - start_time
+
+
+def print_verify_summary(
+    theme: Theme,
+    stats: VerifyStats,
+    planned_by_cat: dict[str, Counter[str]],
+    planned_bytes_by_cat: dict[str, Counter[str]],
+    cat_order: Sequence[str],
+    project_dir: Path,
+    total_files: int,
+    total_bytes: int,
+    elapsed: float,
+    mode: VerifyMode,
+) -> None:
+    """Print the verification summary table and any detected issues."""
+    print()
+    mode_label = "blake2b" if mode is VerifyMode.FULL else "fast"
+    if not stats.issues:
+        summary_meta = (
+            f"{stats.ok_count}/{total_files} files · {format_bytes(total_bytes)} "
+            f"· {mode_label} · in {format_duration(elapsed)}"
+        )
+        print(f"{theme.bold_green('Verified OK')} {theme.dim('(' + summary_meta + ')')}")
+    else:
+        issue_counts = Counter(issue.kind for issue in stats.issues)
+        parts = [f"{stats.ok_count}/{total_files} ok"]
+        for kind in VerifyIssueKind:
+            if issue_counts[kind]:
+                parts.append(f"{issue_counts[kind]} {kind}")
+        parts.extend([format_bytes(total_bytes), mode_label, f"in {format_duration(elapsed)}"])
+        print(f"{theme.red('Verification FAILED')} {theme.dim('(' + ' · '.join(parts) + ')')}")
+
+    for cat in cat_order:
+        ext_counts = planned_by_cat.get(cat)
+        if not ext_counts:
+            continue
+        ext_bytes = planned_bytes_by_cat.get(cat, Counter())
+        done_exts = stats.done_ext_by_cat.get(cat, Counter())
+        cat_total = sum(ext_counts.values())
+        cat_ok = stats.ok_by_cat.get(cat, 0)
+        cat_bad = stats.issue_by_cat.get(cat, 0)
+        cat_size = format_bytes(sum(ext_bytes.values()))
+        ext_summary = _format_ext_breakdown(ext_counts, ext_bytes, done_ext_counts=done_exts)
+        status_bits = f"{cat_ok} ok" + (f", {cat_bad} failed" if cat_bad else "")
+        count_col = f"{cat_ok}/{cat_total}"
+        print(f"  {cat:<11} {count_col:>7}  {cat_size:>9}  {status_bits:<22} {theme.dim(f'({ext_summary})')}")
+
+    if stats.issues:
+        print()
+        print(theme.red(f"Issues ({len(stats.issues)}):"))
+        for issue in stats.issues:
+            rel_dest = _rel_display(issue.dest_path, project_dir)
+            tag = issue.kind.upper()
+            if issue.src == issue.dest_path:
+                print(f"  {theme.red(f'{tag:<8}')} {rel_dest} {theme.dim(f'({issue.detail})')}")
+            else:
+                print(
+                    f"  {theme.red(f'{tag:<8}')} {issue.src} {theme.dim('->')} {rel_dest} "
+                    f"{theme.dim(f'({issue.detail})')}"
+                )
 
 
 def print_summary(
@@ -3362,7 +4081,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.init_config:
         return handle_init_config(args, project_dir, theme)
 
-    if not args.sources:
+    verify_mode: VerifyMode | None = (
+        VerifyMode.FULL if args.verify_full else (VerifyMode.FAST if args.verify else None)
+    )
+    if verify_mode is not None:
+        bad_flags = [
+            flag
+            for flag, active in (("--dry-run", args.dry_run), ("--move", args.move), ("--force", args.force))
+            if active
+        ]
+        if bad_flags:
+            verify_flag = "--verify-full" if verify_mode is VerifyMode.FULL else "--verify"
+            print(
+                f"Error: {verify_flag} is read-only and cannot be combined with {', '.join(bad_flags)}.",
+                file=sys.stderr,
+            )
+            return 2
+
+    if not args.sources and verify_mode is None:
         print(
             "Error: At least one source folder is required (or pass --init-config to generate a config file).",
             file=sys.stderr,
@@ -3442,7 +4178,127 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Error: --scroll-lines must be >= 1 (got {scroll_lines}).", file=sys.stderr)
         return 1
 
-    scan_warnings: list[str] = []
+    manifest_warnings: list[str] = []
+    manifest = TransferManifest.load(project_dir, warnings=manifest_warnings)
+    for warn in manifest_warnings:
+        print(f"{theme.yellow('Warning:')} {warn}", file=sys.stderr)
+
+    cat_order = config.category_order
+    include_videos = not args.photos_only
+    include_photos = not args.videos_only
+    include_extras = not args.videos_only and not args.photos_only
+
+    # Standalone --verify / --verify-full mode
+    if verify_mode is not None:
+        verify_targets: list[VerifyTarget]
+        if valid_sources:
+            scan_warnings: list[str] = []
+            try:
+                bundles = collect_planned_bundles(
+                    valid_sources=valid_sources,
+                    project_dir=project_dir,
+                    dest_roots=dest_roots,
+                    config=config,
+                    date_priority=date_priority,
+                    recursive=recursive,
+                    include_videos=include_videos,
+                    include_photos=include_photos,
+                    include_extras=include_extras,
+                    theme=theme,
+                    use_spinner=use_spinner,
+                    warnings=scan_warnings,
+                    manifest=manifest,
+                    use_manifest_cache=True,
+                )
+            except KeyboardInterrupt:
+                print(f"\n{theme.red('Cancelled by user.')}", file=sys.stderr)
+                return 130
+            except ImportMediaError as exc:
+                print(f"\n{exc.format_message(theme)}", file=sys.stderr)
+                return 1
+            except OSError as exc:
+                print(f"\n{_os_error('scanning source folders', exc).format_message(theme)}", file=sys.stderr)
+                return 1
+
+            for warn in scan_warnings:
+                print(f"{theme.yellow('Warning:')} {warn}", file=sys.stderr)
+
+            if not bundles:
+                print("No media files found.")
+                return 0
+
+            plan = sort_bundles(bundles, sort_order)
+            try:
+                verify_targets = build_verify_targets_from_plan(plan, project_dir, manifest)
+            except ImportMediaError as exc:
+                print(f"\n{exc.format_message(theme)}", file=sys.stderr)
+                return 1
+        else:
+            if not manifest.loaded_from_disk or not manifest.entries:
+                print(
+                    f"Error: No transfer manifest found at {manifest.path}.\n"
+                    "Pass one or more source folders to verify against (e.g. ./import_media.py --verify /path/src).",
+                    file=sys.stderr,
+                )
+                return 1
+            verify_targets = build_verify_targets_from_manifest(
+                manifest,
+                project_dir,
+                include_videos=include_videos,
+                include_photos=include_photos,
+                include_extras=include_extras,
+            )
+            if not verify_targets:
+                print("No matching files found in manifest.")
+                return 0
+
+        print_header(
+            theme,
+            project_dir,
+            config,
+            verbose=verbose,
+            dry_run=False,
+            force=False,
+            verify_mode=verify_mode,
+            manifest=manifest,
+        )
+        try:
+            v_stats, v_by_cat, v_bytes_by_cat, v_elapsed = execute_verification(
+                targets=verify_targets,
+                project_dir=project_dir,
+                dest_roots=dest_roots,
+                cat_order=cat_order,
+                mode=verify_mode,
+                verbose=verbose,
+                scroll_lines=scroll_lines,
+                theme=theme,
+                use_live_ui=use_live_ui,
+            )
+        except KeyboardInterrupt:
+            print(f"\n{theme.red('Cancelled by user.')}", file=sys.stderr)
+            return 130
+        except ImportMediaError as exc:
+            print(f"\n{exc.format_message(theme)}", file=sys.stderr)
+            return 1
+        except OSError as exc:
+            print(f"\n{_os_error('verifying files', exc).format_message(theme)}", file=sys.stderr)
+            return 1
+
+        print_verify_summary(
+            theme=theme,
+            stats=v_stats,
+            planned_by_cat=v_by_cat,
+            planned_bytes_by_cat=v_bytes_by_cat,
+            cat_order=cat_order,
+            project_dir=project_dir,
+            total_files=len(verify_targets),
+            total_bytes=sum(t.expected_size for t in verify_targets),
+            elapsed=v_elapsed,
+            mode=verify_mode,
+        )
+        return 1 if v_stats.issues else 0
+
+    scan_warnings = []
     try:
         bundles = collect_planned_bundles(
             valid_sources=valid_sources,
@@ -3451,12 +4307,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             config=config,
             date_priority=date_priority,
             recursive=recursive,
-            include_videos=not args.photos_only,
-            include_photos=not args.videos_only,
-            include_extras=not args.videos_only and not args.photos_only,
+            include_videos=include_videos,
+            include_photos=include_photos,
+            include_extras=include_extras,
             theme=theme,
             use_spinner=use_spinner,
             warnings=scan_warnings,
+            manifest=manifest,
+            use_manifest_cache=not args.force,
         )
     except KeyboardInterrupt:
         print(f"\n{theme.red('Cancelled by user.')}", file=sys.stderr)
@@ -3484,9 +4342,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     total_files = len(plan)
     total_bytes = sum(item.size for item in plan)
-    cat_order = config.category_order
 
-    print_header(theme, project_dir, config, verbose=verbose, dry_run=args.dry_run, force=args.force)
+    print_header(
+        theme,
+        project_dir,
+        config,
+        verbose=verbose,
+        dry_run=args.dry_run,
+        force=args.force,
+        manifest=manifest,
+    )
     if not use_live_ui:
         print_type_counts(
             theme,
@@ -3499,18 +4364,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print()
 
+    save_warnings: list[str] = []
     try:
-        stats, elapsed = execute_plan(
+        stats, elapsed, completed_targets = execute_plan(
             plan=plan,
             project_dir=project_dir,
             planned_by_cat=planned_by_cat,
             planned_bytes_by_cat=planned_bytes_by_cat,
             cat_order=cat_order,
             args=args,
+            date_priority=date_priority,
             verbose=verbose,
             scroll_lines=scroll_lines,
             theme=theme,
             use_live_ui=use_live_ui,
+            manifest=manifest,
+            warnings=save_warnings,
         )
     except KeyboardInterrupt:
         print(
@@ -3535,6 +4404,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"\n{_os_error('transferring files', exc).format_message(theme)}", file=sys.stderr)
         return 1
 
+    for warn in save_warnings:
+        print(f"{theme.yellow('Warning:')} {warn}", file=sys.stderr)
+
     print_summary(
         theme=theme,
         stats=stats,
@@ -3546,6 +4418,48 @@ def main(argv: Sequence[str] | None = None) -> int:
         move=args.move,
         dry_run=args.dry_run,
     )
+
+    if not args.dry_run and config.post_verify is not PostVerifyMode.NONE and completed_targets:
+        post_mode = VerifyMode.FULL if config.post_verify is PostVerifyMode.FULL else VerifyMode.FAST
+        mode_tag = "VERIFY FULL" if post_mode is VerifyMode.FULL else "VERIFY"
+        print(f"\n{theme.bold_cyan(f'Post-transfer verification [{mode_tag}]')}")
+        try:
+            v_stats, v_by_cat, v_bytes_by_cat, v_elapsed = execute_verification(
+                targets=completed_targets,
+                project_dir=project_dir,
+                dest_roots=dest_roots,
+                cat_order=cat_order,
+                mode=post_mode,
+                verbose=verbose,
+                scroll_lines=scroll_lines,
+                theme=theme,
+                use_live_ui=use_live_ui,
+            )
+        except KeyboardInterrupt:
+            print(f"\n{theme.red('Verification cancelled by user.')}", file=sys.stderr)
+            return 130
+        except ImportMediaError as exc:
+            print(f"\n{exc.format_message(theme)}", file=sys.stderr)
+            return 1
+        except OSError as exc:
+            print(f"\n{_os_error('verifying transferred files', exc).format_message(theme)}", file=sys.stderr)
+            return 1
+
+        print_verify_summary(
+            theme=theme,
+            stats=v_stats,
+            planned_by_cat=v_by_cat,
+            planned_bytes_by_cat=v_bytes_by_cat,
+            cat_order=cat_order,
+            project_dir=project_dir,
+            total_files=len(completed_targets),
+            total_bytes=sum(t.expected_size for t in completed_targets),
+            elapsed=v_elapsed,
+            mode=post_mode,
+        )
+        if v_stats.issues:
+            return 1
+
     return 0
 
 

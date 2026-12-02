@@ -2,7 +2,7 @@
 name = "shootkit-dev"
 version = "0.1.0"
 description = "Development tooling, linting, typechecking, and tests for shootkit"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 
 [dependency-groups]
 dev = [
@@ -21,7 +21,7 @@ warn_unused_ignores = true
 testpaths = ["tests"]
 
 [tool.ruff]
-target-version = "py39"
+target-version = "py311"
 line-length = 120
 
 [tool.ruff.lint]

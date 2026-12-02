@@ -104,7 +104,7 @@ Summary (copied 19 · skipped 1 · 18.42 GB · in 00:44)
 
 | Argument | Default | Description |
 | --- | --- | --- |
-| `sources` | *(required unless `--init-config`)* | One or more source folders to search for media files and associated metadata. |
+| `sources` | *(required unless `--init-config`, `--verify`, or `--verify-full`)* | One or more source folders to search for media files and associated metadata. |
 | `-p`, `--project PATH` | Current working directory | Project folder that all `destination` paths are resolved relative to. |
 | `-c`, `--config PATH` | `<project>/import_media.toml` | Path to a TOML config file (checks `<project>/import_media.toml`, then `<script_dir>/import_media.toml`, then falls back to built-in defaults). |
 | `--init-config` | `false` | Generate a commented default `import_media.toml` (at `--config` or `<project>/import_media.toml`) and exit. Combine with `-f` / `--force` to overwrite an existing config. |
@@ -112,8 +112,10 @@ Summary (copied 19 · skipped 1 · 18.42 GB · in 00:44)
 | `--no-recursive` | `false` | Only search the top level of each source folder (overrides `recursive` in config). |
 | `--move` | `false` | Move files instead of copying them (resumable across devices; source is deleted only after atomic completion). |
 | `-f`, `--force` | `false` | Force copy all files from scratch, ignoring `.part` files and atomically overwriting existing destinations. |
-| `--videos-only` | `false` | Only import video files (regular + 360) and their sidecars. Mutually exclusive with `--photos-only`. |
-| `--photos-only` | `false` | Only import photo files and their sidecars. Mutually exclusive with `--videos-only`. |
+| `--verify` | `false` | Verify that all files from `sources` (or all entries in `.import_media_manifest.json` if no sources are passed) exist at their destinations with matching sizes and no leftover `.part` files, then exit (`0` = OK, `1` = issues found). |
+| `--verify-full` | `false` | Same completeness check as `--verify`, plus full 100% `BLAKE2b` checksum verification of every file, then exit (`0` = OK, `1` = issues found). |
+| `--videos-only` | `false` | Only import (or verify) video files (regular + 360) and their sidecars. Mutually exclusive with `--photos-only`. |
+| `--photos-only` | `false` | Only import (or verify) photo files and their sidecars. Mutually exclusive with `--videos-only`. |
 | `--date-priority MODE` | `auto` *(or config value)* | How to resolve shoot date when both filename date and metadata/created time exist: `auto`, `filename`, `metadata`, or `earliest`. |
 | `--sort ORDER` | `smallest` *(or config value)* | Bundle transfer order (primary file + sidecars kept together): `smallest`, `largest`, `date`, or `default`. |
 | `--scroll-lines N` | `10` *(or config value)* | Max number of recent/active files shown in the live scrolling box (integer `>= 1`). |
@@ -130,6 +132,9 @@ Examples:
 ./import_media.py --date-priority filename /path/src   # Prefer filename date over metadata
 ./import_media.py --sort largest --scroll-lines 15 /path/src  # Copy largest bundles first with 15 visible lines
 ./import_media.py --move /Volumes/SD_CARD              # Move files instead of copying
+./import_media.py --verify /Volumes/SD_CARD            # Fast completeness check (presence, size, no .part files)
+./import_media.py --verify-full /Volumes/SD_CARD       # Full BLAKE2b checksum verification against source/manifest
+./import_media.py --verify-full                        # Verify all files recorded in .import_media_manifest.json
 ./import_media.py --force /path/src                    # Re-copy everything from scratch
 ./import_media.py --init-config                        # Generate a commented default import_media.toml
 ./import_media.py -p /path/to/project -c custom.toml /path/src  # Use a specific project directory and config file
@@ -150,6 +155,7 @@ CLI flags override these settings when explicitly passed:
 | `recursive` | `true` | `true` / `false` | `--no-recursive` | Search subdirectories inside source folders. |
 | `verbose` | `false` | `true` / `false` | `-v` / `--verbose` | Always show destination paths per file type in the header and each file's detected shoot date and metadata source. |
 | `scroll_lines` | `10` | Integer `>= 1` | `--scroll-lines` | Max number of recent/active files shown in the live scrolling box. |
+| `post_verify` | `"none"` | `"none"`, `"fast"`, `"full"` | — | Automatically run fast (`"fast"`) or full `BLAKE2b` (`"full"`) verification immediately after a transfer completes. |
 
 #### `[types.<name>]`
 
@@ -176,19 +182,20 @@ extensions = [".wav", ".aif", ".mp3", ".flac"]
 sidecar_extensions = [".xml"]
 ```
 
-### Resumable Transfers
+### Resumable Transfers & Verification
 
-Transfers are resumable by default:
+Transfers are resumable by default and tracked in a hidden per-file manifest:
 
-- Every file is staged into a hidden `.<filename>.part` file and atomically renamed into place only once 100% written.
+- Every file is staged into a hidden `.<filename>.part` file, hashed inline with `BLAKE2b` as chunks stream (zero extra read pass), and atomically renamed into place only once 100% written.
+- Completed transfers are recorded in `<project>/.import_media_manifest.json` (saved atomically in checkpoints and on exit/`Ctrl+C`). Restarting an interrupted transfer uses the manifest to skip metadata parsing and disk reads for already-completed files, automatically falling back to content verification if a source file changed, a destination file is missing, or config routing changed.
 - If a run is interrupted (`Ctrl+C`, disconnected drive, sleep/crash), the `.part` file is kept. Re-running the same command verifies the existing prefix bytes and resumes from where it left off (also recovers truncated partial files left directly at the destination). Corrupted partial files are automatically discarded and restarted from byte 0.
-- Every run scans the source folder(s) fresh, so newly added files (even with earlier shoot dates) are always picked up while already-copied files are skipped.
 - Colliding files with different contents are safely renamed (`_1`, `_2`, …) instead of overwritten.
-- Pass `-f` / `--force` to ignore existing/partial files and re-copy everything from scratch (atomically overwriting existing destinations).
+- Pass `-f` / `--force` to ignore existing/partial files and manifest entries, re-copying everything from scratch (atomically overwriting existing destinations).
+- Run `--verify` (fast presence/size/no-`.part` check) or `--verify-full` (100% `BLAKE2b` integrity check) anytime, or set `post_verify = "fast"` / `"full"` under `[general]` in `import_media.toml` to verify automatically after every transfer.
 
 ## Requirements
 
-- **Runtime**: Python 3.9+ (standard library only; automatically uses `exiftool`, `ffprobe`, or macOS `sips`/`mdls` if available)
+- **Runtime**: [`uv`](https://docs.astral.sh/uv/) (runs the script directly via `#!/usr/bin/env -S uv run --script` with Python 3.11+ and standard library only) — or invoke directly with `python3.11+ import_media.py`. Automatically uses `exiftool`, `ffprobe`, or macOS `sips`/`mdls` if available.
 
 ## Development
 
@@ -196,9 +203,8 @@ Development tooling, linting, typechecking, and tests live in `dev/` and are man
 
 ### Development Requirements
 
-- [`uv`](https://docs.astral.sh/uv/) (automatically provisions Python and installs `ruff`, `tombi`, `mypy`, and `pytest` from `dev/pyproject.toml`)
+- [`uv`](https://docs.astral.sh/uv/) (automatically provisions Python 3.11+ and installs `ruff`, `tombi`, `mypy`, and `pytest` from `dev/pyproject.toml`)
 - `make`
-- Python 3.10+ for the dev toolchain (the `import_media.py` script itself targets Python 3.9+)
 
 ### Running Lint & Tests
 

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
+import json
 import os
 import pty
 import re
@@ -15,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
 
@@ -52,7 +54,7 @@ def make_mov_with_qt_creationdate(iso_str: str) -> bytes:
 
 
 def make_mkv_with_date_utc(dt_utc: datetime) -> bytes:
-    matroska_epoch = datetime(2001, 1, 1, tzinfo=timezone.utc)
+    matroska_epoch = datetime(2001, 1, 1, tzinfo=UTC)
     ns = int((dt_utc - matroska_epoch).total_seconds() * 1_000_000_000)
     date_elem = b"\x44\x61\x88" + ns.to_bytes(8, "big", signed=True)
     info_elem = b"\x15\x49\xa9\x66" + bytes([0x80 | len(date_elem)]) + date_elem
@@ -132,7 +134,7 @@ class TestRoutingAndMetadata(ImportMediaTestBase):
 
         # GoPro MP4 (mvhd) + GL LRV + THM
         (gopro_dir / "GX010123.MP4").write_bytes(
-            make_mp4_with_mvhd(datetime(2026, 3, 5, 18, 0, 0, tzinfo=timezone.utc))
+            make_mp4_with_mvhd(datetime(2026, 3, 5, 18, 0, 0, tzinfo=UTC))
         )
         (gopro_dir / "GL010123.LRV").write_bytes(b"gopro lrv")
         (gopro_dir / "GX010123.THM").write_bytes(b"gopro thm")
@@ -141,7 +143,7 @@ class TestRoutingAndMetadata(ImportMediaTestBase):
         (gopro_dir / "qt_clip.mov").write_bytes(make_mov_with_qt_creationdate("2026-07-04T23:30:00-0700"))
         (gopro_dir / "qt_clip.mov.xmp").write_text("<xmp/>", encoding="utf-8")
         (gopro_dir / "render.mkv").write_bytes(
-            make_mkv_with_date_utc(datetime(2026, 11, 9, 18, 0, 0, tzinfo=timezone.utc))
+            make_mkv_with_date_utc(datetime(2026, 11, 9, 18, 0, 0, tzinfo=UTC))
         )
         (gopro_dir / "render.xml").write_text("<meta/>", encoding="utf-8")
 
@@ -153,7 +155,7 @@ class TestRoutingAndMetadata(ImportMediaTestBase):
         (insta_dir / "PRO_VID_20260815_091500_00_002.mp4").write_bytes(b"pro mp4")
         (insta_dir / "PRO_LRV_20260815_091500_01_002.lrv").write_bytes(b"pro lrv")
         (insta_dir / "VID_20260601_120000.mp4").write_bytes(
-            make_mp4_with_mvhd(datetime(2026, 6, 1, 18, 0, 0, tzinfo=timezone.utc))
+            make_mp4_with_mvhd(datetime(2026, 6, 1, 18, 0, 0, tzinfo=UTC))
         )
 
         # Sony RAW + JPG + bare XMP (pairs with ARW) + double-ext JPG.xmp
@@ -169,7 +171,7 @@ class TestRoutingAndMetadata(ImportMediaTestBase):
         os.utime(heic, (jul12, jul12))
         (iphone_dir / "IMG_0042.AAE").write_text("<plist/>", encoding="utf-8")
         (iphone_dir / "IMG_0042.MOV").write_bytes(
-            make_mp4_with_mvhd(datetime(2026, 7, 12, 18, 0, 0, tzinfo=timezone.utc))
+            make_mp4_with_mvhd(datetime(2026, 7, 12, 18, 0, 0, tzinfo=UTC))
         )
 
         res = self.run_import("-v", str(src))
@@ -225,7 +227,7 @@ class TestDatePriorityAndFilenameDates(ImportMediaTestBase):
         (src / "DJI_20260612143022_0001_D.MP4").write_bytes(b"dji")
         (src / "02-14-2026_valentine.jpg").write_bytes(b"jpg")
         (src / "2026-03-10_reencoded.mp4").write_bytes(
-            make_mp4_with_mvhd(datetime(2026, 11, 30, 18, 0, 0, tzinfo=timezone.utc))
+            make_mp4_with_mvhd(datetime(2026, 11, 30, 18, 0, 0, tzinfo=UTC))
         )
         (src / "PXL_20261024_021500123.jpg").write_bytes(make_jpeg_with_exif("2026:10:23 19:15:00"))
 
@@ -677,6 +679,165 @@ class TestDescriptiveErrors(ImportMediaTestBase):
             self.assertIn("Hint:", r_err.stderr)
         finally:
             os.chmod(unreadable_clip, 0o644)
+
+
+class TestManifestAndVerification(ImportMediaTestBase):
+    def test_manifest_inline_blake2b_fast_restart_and_invalidation(self) -> None:
+        src = self.tmp_path / "shoot"
+        src.mkdir()
+
+        clip_data = os.urandom(512 * 1024)
+        photo_data = make_jpeg_with_exif("2026:10:23 14:32:10")
+        clip = src / "2026-10-23_clip.mp4"
+        photo = src / "DSC00001.JPG"
+        sidecar = src / "DSC00001.XMP"
+        clip.write_bytes(clip_data)
+        photo.write_bytes(photo_data)
+        sidecar.write_text("<xmp/>", encoding="utf-8")
+
+        # Seed a partial .part for clip to verify resumed copies still compute full-file BLAKE2b
+        vid_dir = self.proj / "01_source_files/00_video/10/23"
+        vid_dir.mkdir(parents=True)
+        (vid_dir / ".2026-10-23_clip.mp4.part").write_bytes(clip_data[: 200_000])
+
+        r1 = self.run_import(str(src))
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertIn("resumed 1", r1.stdout)
+
+        manifest_path = self.proj / ".import_media_manifest.json"
+        self.assertTrue(manifest_path.is_file())
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        entries = data["entries"]
+        self.assertEqual(len(entries), 3)
+        self.assertEqual(entries[str(clip.resolve())]["blake2b"], hashlib.blake2b(clip_data).hexdigest())
+        self.assertEqual(entries[str(photo.resolve())]["blake2b"], hashlib.blake2b(photo_data).hexdigest())
+
+        # Restart hits manifest cache cleanly (verbose shows "(verified in manifest)")
+        r2 = self.run_import("-v", str(src))
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("copied 0", r2.stdout)
+        self.assertIn("skipped 3", r2.stdout)
+        self.assertIn("(verified in manifest)", r2.stdout)
+
+        # Deleting a destination file invalidates its manifest cache hit and re-copies it
+        dst_photo = self.proj / "01_source_files/02_photo/10/23/JPG/DSC00001.JPG"
+        dst_photo.unlink()
+        r3 = self.run_import(str(src))
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertIn("copied 1", r3.stdout)
+        self.assertIn("skipped 2", r3.stdout)
+        self.assertEqual(dst_photo.read_bytes(), photo_data)
+
+        # Changing folder_format invalidates cached routing and copies to the new folder
+        custom_cfg = self.proj / "reformat.toml"
+        custom_cfg.write_text('[types.video]\nfolder_format = "{date}"\n', encoding="utf-8")
+        r4 = self.run_import("-c", str(custom_cfg), "--videos-only", str(src))
+        self.assertEqual(r4.returncode, 0, r4.stderr)
+        self.assertIn("copied 1", r4.stdout)
+        self.assertTrue((self.proj / "01_source_files/00_video/2026-10-23/2026-10-23_clip.mp4").is_file())
+
+    def test_verify_and_verify_full_modes_and_issue_detection(self) -> None:
+        src = self.tmp_path / "card"
+        src.mkdir()
+        clip_data = os.urandom(300_000)
+        photo_data = os.urandom(120_000)
+        (src / "2026-10-23_a.mp4").write_bytes(clip_data)
+        (src / "2026-10-23_b.arw").write_bytes(photo_data)
+
+        # Mutual exclusion guard
+        r_bad = self.run_import("--verify", "--dry-run", str(src))
+        self.assertEqual(r_bad.returncode, 2)
+
+        # Transfer first
+        r_copy = self.run_import(str(src))
+        self.assertEqual(r_copy.returncode, 0, r_copy.stderr)
+
+        # Fast --verify with source passes
+        r_vfast = self.run_import("--verify", "-v", str(src))
+        self.assertEqual(r_vfast.returncode, 0, r_vfast.stderr)
+        self.assertIn("Verified OK", r_vfast.stdout)
+        self.assertIn("2/2 files", r_vfast.stdout)
+
+        # Full --verify-full with source passes via manifest BLAKE2b
+        r_vfull = self.run_import("--verify-full", "-v", str(src))
+        self.assertEqual(r_vfull.returncode, 0, r_vfull.stderr)
+        self.assertIn("Verified OK", r_vfull.stdout)
+        self.assertIn("blake2b", r_vfull.stdout)
+        self.assertIn("(blake2b via manifest)", r_vfull.stdout)
+
+        # Corrupt 1 bit in the middle of the destination video (keeping identical file size!)
+        dst_clip = self.proj / "01_source_files/00_video/10/23/2026-10-23_a.mp4"
+        corrupted = bytearray(clip_data)
+        corrupted[len(corrupted) // 2] ^= 0x01
+        dst_clip.write_bytes(bytes(corrupted))
+
+        # Fast --verify still passes on size, while --verify-full catches the 1-bit corruption!
+        r_vfull_bad = self.run_import("--verify-full", str(src))
+        self.assertEqual(r_vfull_bad.returncode, 1)
+        self.assertIn("Verification FAILED", r_vfull_bad.stdout)
+        self.assertIn("1 corrupt", r_vfull_bad.stdout)
+        self.assertIn("CORRUPT", r_vfull_bad.stdout)
+        self.assertIn("blake2b mismatch", r_vfull_bad.stdout)
+
+        # Remove source folder completely and run manifest-only --verify-full (no sources arg)
+        shutil.rmtree(src)
+        r_manifest_only_bad = self.run_import("--verify-full")
+        self.assertEqual(r_manifest_only_bad.returncode, 1)
+        self.assertIn("CORRUPT", r_manifest_only_bad.stdout)
+
+        # Restore clip and replace photo with a partial .part -> manifest-only --verify catches PARTIAL
+        dst_clip.write_bytes(clip_data)
+        dst_photo = self.proj / "01_source_files/02_photo/10/23/ARW/2026-10-23_b.arw"
+        dst_photo.unlink()
+        (dst_photo.parent / ".2026-10-23_b.arw.part").write_bytes(photo_data[: 50_000])
+        r_partial = self.run_import("--verify")
+        self.assertEqual(r_partial.returncode, 1)
+        self.assertIn("1 partial", r_partial.stdout)
+        self.assertIn("PARTIAL", r_partial.stdout)
+
+        # Remove .part -> manifest-only --verify catches MISSING
+        (dst_photo.parent / ".2026-10-23_b.arw.part").unlink()
+        r_missing = self.run_import("--verify")
+        self.assertEqual(r_missing.returncode, 1)
+        self.assertIn("1 missing", r_missing.stdout)
+        self.assertIn("MISSING", r_missing.stdout)
+
+        # Restore photo -> manifest-only --verify-full passes cleanly!
+        dst_photo.write_bytes(photo_data)
+        r_ok = self.run_import("--verify-full")
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertIn("Verified OK", r_ok.stdout)
+
+    def test_toml_post_verify_option(self) -> None:
+        src = self.tmp_path / "src"
+        src.mkdir()
+        (src / "2026-10-23_clip.mp4").write_bytes(os.urandom(64 * 1024))
+        (src / "2026-10-23_pic.jpg").write_bytes(os.urandom(32 * 1024))
+
+        # Invalid post_verify value rejected cleanly
+        bad_cfg = self.proj / "bad_pv.toml"
+        bad_cfg.write_text('[general]\npost_verify = "bogus"\n', encoding="utf-8")
+        r_bad = self.run_import("-c", str(bad_cfg), str(src))
+        self.assertEqual(r_bad.returncode, 1)
+        self.assertIn("general.post_verify", r_bad.stderr)
+
+        # post_verify = "fast" runs automatically after transfer
+        fast_cfg = self.proj / "fast_pv.toml"
+        fast_cfg.write_text('[general]\npost_verify = "fast"\n', encoding="utf-8")
+        r_fast = self.run_import("-c", str(fast_cfg), str(src))
+        self.assertEqual(r_fast.returncode, 0, r_fast.stderr)
+        self.assertIn("Post-transfer verification [VERIFY]", r_fast.stdout)
+        self.assertIn("Verified OK", r_fast.stdout)
+        self.assertIn("fast", r_fast.stdout)
+
+        # post_verify = "full" runs full BLAKE2b verification automatically after transfer
+        full_cfg = self.proj / "full_pv.toml"
+        full_cfg.write_text('[general]\npost_verify = "full"\n', encoding="utf-8")
+        r_full = self.run_import("-c", str(full_cfg), "--force", str(src))
+        self.assertEqual(r_full.returncode, 0, r_full.stderr)
+        self.assertIn("Post-transfer verification [VERIFY FULL]", r_full.stdout)
+        self.assertIn("Verified OK", r_full.stdout)
+        self.assertIn("blake2b", r_full.stdout)
 
 
 if __name__ == "__main__":

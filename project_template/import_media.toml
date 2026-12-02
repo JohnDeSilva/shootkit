@@ -23,6 +23,7 @@ sort_order = "smallest"  # smallest | largest | date | default (bundle transfer 
 recursive = true  # Search subdirectories inside source folders
 verbose = false  # Show destination paths per file type and detected date sources
 scroll_lines = 10  # Max files shown in the live scrolling box
+post_verify = "none"  # none | fast | full (verify after transfer completes)
 
 # Standard video clips (cameras, drones, phones, screen recordings) and their sidecars.
 [types.video]
