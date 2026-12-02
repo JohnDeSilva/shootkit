@@ -25,17 +25,22 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 from collections import Counter, deque
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, BinaryIO
 
-try:
-    import tomllib as _tomllib  # Python 3.11+
-except ImportError:
-    _tomllib = None  # type: ignore[assignment]
+if TYPE_CHECKING:
+    from typing_extensions import Self
 
-VIDEO_EXTENSIONS: Set[str] = {
+if sys.version_info >= (3, 11):
+    import tomllib as _tomllib
+else:
+    _tomllib = None
+
+VIDEO_EXTENSIONS: set[str] = {
     ".mp4",
     ".mkv",
     ".mov",
@@ -56,7 +61,7 @@ VIDEO_EXTENSIONS: Set[str] = {
     ".crm",
 }
 
-RAW_PHOTO_EXTENSIONS: Set[str] = {
+RAW_PHOTO_EXTENSIONS: set[str] = {
     ".arw",
     ".cr2",
     ".cr3",
@@ -81,7 +86,7 @@ RAW_PHOTO_EXTENSIONS: Set[str] = {
     ".raw",
 }
 
-STANDARD_PHOTO_EXTENSIONS: Set[str] = {
+STANDARD_PHOTO_EXTENSIONS: set[str] = {
     ".jpg",
     ".jpeg",
     ".png",
@@ -96,9 +101,9 @@ STANDARD_PHOTO_EXTENSIONS: Set[str] = {
     ".avif",
 }
 
-PHOTO_EXTENSIONS: Set[str] = RAW_PHOTO_EXTENSIONS | STANDARD_PHOTO_EXTENSIONS
+PHOTO_EXTENSIONS: set[str] = RAW_PHOTO_EXTENSIONS | STANDARD_PHOTO_EXTENSIONS
 
-VIDEO_METADATA_EXTENSIONS: Set[str] = {
+VIDEO_METADATA_EXTENSIONS: set[str] = {
     ".xml",
     ".lrv",
     ".lrf",
@@ -123,7 +128,7 @@ VIDEO_METADATA_EXTENSIONS: Set[str] = {
     ".gyro",
 }
 
-PHOTO_METADATA_EXTENSIONS: Set[str] = {
+PHOTO_METADATA_EXTENSIONS: set[str] = {
     ".xmp",
     ".aae",
     ".xml",
@@ -134,8 +139,8 @@ PHOTO_METADATA_EXTENSIONS: Set[str] = {
     ".on1",
 }
 
-VIDEO_360_EXTENSIONS: Set[str] = {".insv"}
-VIDEO_360_METADATA_EXTENSIONS: Set[str] = {
+VIDEO_360_EXTENSIONS: set[str] = {".insv"}
+VIDEO_360_METADATA_EXTENSIONS: set[str] = {
     ".lrv",
     ".xml",
     ".xmp",
@@ -146,15 +151,15 @@ VIDEO_360_METADATA_EXTENSIONS: Set[str] = {
     ".json",
 }
 
-VALID_DATE_PRIORITIES: Set[str] = {"auto", "filename", "metadata", "earliest"}
-VALID_SORT_ORDERS: Set[str] = {"smallest", "largest", "date", "default"}
-VALID_FOLDER_PLACEHOLDERS: Set[str] = {"year", "month", "day", "date", "file_type", "ext"}
+VALID_DATE_PRIORITIES: set[str] = {"auto", "filename", "metadata", "earliest"}
+VALID_SORT_ORDERS: set[str] = {"smallest", "largest", "date", "default"}
+VALID_FOLDER_PLACEHOLDERS: set[str] = {"year", "month", "day", "date", "file_type", "ext"}
 DEFAULT_CONFIG_NAME = "import_media.toml"
 
 
-def _normalize_extensions(exts: Sequence[str]) -> Set[str]:
+def _normalize_extensions(exts: Sequence[str]) -> set[str]:
     """Normalize extension strings to lowercase with a leading dot (e.g. 'MP4' -> '.mp4')."""
-    result: Set[str] = set()
+    result: set[str] = set()
     for raw in exts:
         s = str(raw).strip().lower()
         if not s:
@@ -197,7 +202,7 @@ def _parse_toml_scalar(raw: str, line_no: int) -> Any:
     val = raw.strip()
     if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
         inner = val[1:-1]
-        out: List[str] = []
+        out: list[str] = []
         i = 0
         while i < len(inner):
             ch = inner[i]
@@ -221,10 +226,10 @@ def _parse_toml_scalar(raw: str, line_no: int) -> Any:
     raise ValueError(f"Unsupported TOML value on line {line_no}: {val!r}")
 
 
-def _split_toml_array(body: str, line_no: int) -> List[Any]:
+def _split_toml_array(body: str, line_no: int) -> list[Any]:
     """Parse the comma-separated items inside a TOML [...] array."""
-    items: List[Any] = []
-    buf: List[str] = []
+    items: list[Any] = []
+    buf: list[str] = []
     in_double = False
     in_single = False
     escaped = False
@@ -267,10 +272,10 @@ def _split_toml_array(body: str, line_no: int) -> List[Any]:
     return items
 
 
-def _parse_toml_simple(text: str) -> Dict[str, Any]:
+def _parse_toml_simple(text: str) -> dict[str, Any]:
     """Minimal zero-dependency TOML parser fallback for Python 3.9/3.10."""
-    root: Dict[str, Any] = {}
-    current: Dict[str, Any] = root
+    root: dict[str, Any] = {}
+    current: dict[str, Any] = root
     lines = text.splitlines()
     i = 0
 
@@ -290,7 +295,7 @@ def _parse_toml_simple(text: str) -> Dict[str, Any]:
             for part in parts:
                 nxt = target.setdefault(part, {})
                 if not isinstance(nxt, dict):
-                    raise ValueError(f"TOML key conflict at {section!r} on line {line_no}")
+                    raise TypeError(f"TOML key conflict at {section!r} on line {line_no}")
                 target = nxt
             current = target
             continue
@@ -316,7 +321,7 @@ def _parse_toml_simple(text: str) -> Dict[str, Any]:
     return root
 
 
-def parse_toml(text: str) -> Dict[str, Any]:
+def parse_toml(text: str) -> dict[str, Any]:
     """Parse TOML using stdlib tomllib (Python 3.11+) or built-in fallback (Python 3.9/3.10)."""
     if _tomllib is not None:
         return _tomllib.loads(text)
@@ -329,13 +334,13 @@ class MediaTypeConfig:
     label: str
     destination: str
     folder_format: str
-    extensions: Set[str]
-    sidecar_extensions: Set[str] = field(default_factory=set)
-    raw_extensions: Set[str] = field(default_factory=set)
+    extensions: set[str]
+    sidecar_extensions: set[str] = field(default_factory=set)
+    raw_extensions: set[str] = field(default_factory=set)
     detect_insta360_naming: bool = False
 
     @property
-    def all_extensions(self) -> Set[str]:
+    def all_extensions(self) -> set[str]:
         return self.extensions | self.raw_extensions
 
 
@@ -347,24 +352,24 @@ class ImportConfig:
     video: MediaTypeConfig
     video_360: MediaTypeConfig
     photo: MediaTypeConfig
-    extra_types: List[MediaTypeConfig] = field(default_factory=list)
-    config_path: Optional[Path] = None
+    extra_types: list[MediaTypeConfig] = field(default_factory=list)
+    config_path: Path | None = None
 
     @property
-    def all_types(self) -> List[MediaTypeConfig]:
+    def all_types(self) -> list[MediaTypeConfig]:
         return [self.video, self.video_360, self.photo] + self.extra_types
 
     @property
-    def all_video_extensions(self) -> Set[str]:
+    def all_video_extensions(self) -> set[str]:
         return self.video.extensions | self.video_360.extensions
 
     @property
-    def all_video_sidecar_extensions(self) -> Set[str]:
+    def all_video_sidecar_extensions(self) -> set[str]:
         return self.video.sidecar_extensions | self.video_360.sidecar_extensions
 
     @property
-    def category_order(self) -> List[str]:
-        order: List[str] = []
+    def category_order(self) -> list[str]:
+        order: list[str] = []
         for t in self.all_types:
             if t.label not in order:
                 order.append(t.label)
@@ -460,16 +465,13 @@ def format_destination_dir(
     return base.joinpath(*parts) if parts else base
 
 
-def _format_toml_string_array(values: Sequence[str], per_line: int = 8) -> str:
-    """Format a sorted sequence of strings as a clean multi-line TOML array."""
+def _format_toml_string_array(values: Sequence[str], inline_max: int = 8) -> str:
+    """Format a sorted sequence of strings as a tombi-compliant TOML array."""
     ordered = sorted(values)
-    if len(ordered) <= per_line:
+    if len(ordered) <= inline_max:
         inner = ", ".join(f'"{v}"' for v in ordered)
         return f"[{inner}]"
-    rows: List[str] = []
-    for idx in range(0, len(ordered), per_line):
-        chunk = ", ".join(f'"{v}"' for v in ordered[idx : idx + per_line])
-        rows.append(f"    {chunk},")
+    rows = [f'  "{v}",' for v in ordered]
     return "[\n" + "\n".join(rows) + "\n]"
 
 
@@ -497,9 +499,9 @@ def render_default_toml() -> str:
         "\n"
         "# General import behavior (CLI flags override these settings when passed).\n"
         "[general]\n"
-        f'date_priority = "{cfg.date_priority}"   # auto | filename | metadata | earliest\n'
-        f'sort_order = "{cfg.sort_order}"     # smallest | largest | date | default (bundle transfer order)\n'
-        f"recursive = {'true' if cfg.recursive else 'false'}        # Search subdirectories inside source folders\n"
+        f'date_priority = "{cfg.date_priority}"  # auto | filename | metadata | earliest\n'
+        f'sort_order = "{cfg.sort_order}"  # smallest | largest | date | default (bundle transfer order)\n'
+        f"recursive = {'true' if cfg.recursive else 'false'}  # Search subdirectories inside source folders\n"
         "\n"
         "# Standard video clips (cameras, drones, phones, screen recordings) and their sidecars.\n"
         "[types.video]\n"
@@ -541,11 +543,11 @@ def render_default_toml() -> str:
     )
 
 
-def load_config(explicit_path: Optional[Path], project_dir: Path) -> ImportConfig:
+def load_config(explicit_path: Path | None, project_dir: Path) -> ImportConfig:
     """Load import_media.toml from --config, <project>, or script directory, falling back to defaults."""
     cfg = default_config()
 
-    resolved_cfg: Optional[Path] = None
+    resolved_cfg: Path | None = None
     if explicit_path is not None:
         candidate = explicit_path.expanduser().resolve()
         if not candidate.is_file():
@@ -635,10 +637,10 @@ def load_config(explicit_path: Optional[Path], project_dir: Path) -> ImportConfi
 
     return cfg
 
-MP4_EXTENSIONS: Set[str] = {".mp4", ".mov", ".m4v", ".3gp", ".insv"}
-MKV_EXTENSIONS: Set[str] = {".mkv", ".webm"}
-JPEG_EXTENSIONS: Set[str] = {".jpg", ".jpeg"}
-TIFF_EXIF_EXTENSIONS: Set[str] = {
+MP4_EXTENSIONS: set[str] = {".mp4", ".mov", ".m4v", ".3gp", ".insv"}
+MKV_EXTENSIONS: set[str] = {".mkv", ".webm"}
+JPEG_EXTENSIONS: set[str] = {".jpg", ".jpeg"}
+TIFF_EXIF_EXTENSIONS: set[str] = {
     ".tif",
     ".tiff",
     ".arw",
@@ -696,13 +698,13 @@ FILENAME_MDY_DELIM_RE = re.compile(
     r"(?<!\d)(?P<m>0[1-9]|1[0-2])[-_.](?P<d>0[1-9]|[12]\d|3[01])[-_.](?P<y>(?:199\d|20\d\d))(?!\d)"
 )
 
-_EXIFTOOL_PATH: Optional[str] = shutil.which("exiftool")
-_FFPROBE_PATH: Optional[str] = shutil.which("ffprobe")
-_MDLS_PATH: Optional[str] = shutil.which("mdls")
-_SIPS_PATH: Optional[str] = shutil.which("sips")
+_EXIFTOOL_PATH: str | None = shutil.which("exiftool")
+_FFPROBE_PATH: str | None = shutil.which("ffprobe")
+_MDLS_PATH: str | None = shutil.which("mdls")
+_SIPS_PATH: str | None = shutil.which("sips")
 
 
-def parse_date_string(value: str, convert_utc_to_local: bool = True) -> Optional[datetime]:
+def parse_date_string(value: str, convert_utc_to_local: bool = True) -> datetime | None:
     """Parse common ISO-8601 / EXIF / sips / mdls date strings (Python 3.9 compatible)."""
     if not value:
         return None
@@ -742,9 +744,9 @@ def parse_date_string(value: str, convert_utc_to_local: bool = True) -> Optional
 
 def find_video_sidecars(
     video_path: Path,
-    sibling_photo_stems: Set[str],
-    allowed_extensions: Optional[Set[str]] = None,
-) -> List[Path]:
+    sibling_photo_stems: set[str],
+    allowed_extensions: set[str] | None = None,
+) -> list[Path]:
     """Find metadata/sidecar files in the same directory associated with video_path."""
     sidecar_exts = allowed_extensions if allowed_extensions is not None else VIDEO_METADATA_EXTENSIONS
     parent = video_path.parent
@@ -757,7 +759,7 @@ def find_video_sidecars(
     gopro_match = GOPRO_STEM_RE.match(stem)
     gopro_lrv_stem = f"gl{gopro_match.group(1)}".lower() if gopro_match else None
 
-    insta_lrv_stems: Set[str] = set()
+    insta_lrv_stems: set[str] = set()
     insta_clip_match = INSTA360_CLIP_RE.match(stem)
     if insta_clip_match:
         prefix = (insta_clip_match.group("prefix") or "").lower()
@@ -780,7 +782,7 @@ def find_video_sidecars(
             prefix = (insta_simple_match.group("prefix") or "").lower()
             insta_lrv_stems.add(f"{prefix}lrv_{insta_simple_match.group('tail').lower()}")
 
-    associated: List[Path] = []
+    associated: list[Path] = []
     try:
         entries = sorted(parent.iterdir(), key=lambda p: p.name.lower())
     except OSError:
@@ -799,27 +801,17 @@ def find_video_sidecars(
         cand_stem_lower = candidate.stem.lower()
         cand_name_lower = candidate.name.lower()
 
-        is_match = False
-        # 1. Exact stem match (e.g. video1.xml, video1.lrv, DJI_0001.SRT)
+        # 1. Exact stem match (let sibling photo claim Live Photo .aae/.xmp edit sidecars)
         if cand_stem_lower == stem_lower:
-            # For iPhone Live Photos (IMG_0042.HEIC + IMG_0042.MOV + IMG_0042.AAE),
-            # let the sibling photo claim bare-stem .aae/.xmp edit sidecars.
-            if ext_lower in {".aae", ".xmp"} and stem_lower in sibling_photo_stems:
-                is_match = False
-            else:
-                is_match = True
-        # 2. Double extension (e.g. video1.mp4.xmp, video1.mp4.xml)
-        elif cand_name_lower.startswith(name_lower + "."):
-            is_match = True
-        # 3. Sony XAVC/Alpha sidecar (e.g. C0001.MP4 -> C0001M01.XML)
-        elif ext_lower == ".xml" and sony_xml_re.match(candidate.stem):
-            is_match = True
-        # 4. GoPro sidecar (e.g. GX010123.MP4 -> GL010123.LRV / GL010123.THM)
-        elif gopro_lrv_stem and ext_lower in {".lrv", ".thm"} and cand_stem_lower == gopro_lrv_stem:
-            is_match = True
-        # 5. Insta360 LRV sidecar (e.g. VID_..._00_001.insv -> LRV_..._01_001.lrv)
-        elif insta_lrv_stems and ext_lower == ".lrv" and cand_stem_lower in insta_lrv_stems:
-            is_match = True
+            is_match = not (ext_lower in {".aae", ".xmp"} and stem_lower in sibling_photo_stems)
+        else:
+            # 2. Double ext, 3. Sony M01.XML, 4. GoPro GL*.LRV/.THM, 5. Insta360 LRV_*.lrv
+            is_match = (
+                cand_name_lower.startswith(name_lower + ".")
+                or (ext_lower == ".xml" and bool(sony_xml_re.match(candidate.stem)))
+                or (bool(gopro_lrv_stem) and ext_lower in {".lrv", ".thm"} and cand_stem_lower == gopro_lrv_stem)
+                or (bool(insta_lrv_stems) and ext_lower == ".lrv" and cand_stem_lower in insta_lrv_stems)
+            )
 
         if is_match:
             associated.append(candidate)
@@ -829,8 +821,8 @@ def find_video_sidecars(
 
 def find_photo_sidecars(
     photo_path: Path,
-    allowed_extensions: Optional[Set[str]] = None,
-) -> List[Path]:
+    allowed_extensions: set[str] | None = None,
+) -> list[Path]:
     """Find metadata/edit sidecar files (XMP, AAE, etc.) in the same directory as photo_path."""
     sidecar_exts = allowed_extensions if allowed_extensions is not None else PHOTO_METADATA_EXTENSIONS
     if not sidecar_exts:
@@ -839,7 +831,7 @@ def find_photo_sidecars(
     stem_lower = photo_path.stem.lower()
     name_lower = photo_path.name.lower()
 
-    associated: List[Path] = []
+    associated: list[Path] = []
     try:
         entries = sorted(parent.iterdir(), key=lambda p: p.name.lower())
     except OSError:
@@ -867,7 +859,7 @@ def find_photo_sidecars(
 def is_insta360_video(
     video_path: Path,
     sidecars: Sequence[Path],
-    video_360_cfg: Optional[MediaTypeConfig] = None,
+    video_360_cfg: MediaTypeConfig | None = None,
 ) -> bool:
     """Return True if video_path should route to the 360 video destination."""
     exts_360 = video_360_cfg.extensions if video_360_cfg is not None else VIDEO_360_EXTENSIONS
@@ -884,12 +876,12 @@ def is_insta360_video(
         stem_lower = sidecar.stem.lower()
         if ext == ".insprj":
             return True
-        if ext == ".lrv" and (stem_lower.startswith("lrv_") or stem_lower.startswith("pro_lrv_")):
+        if ext == ".lrv" and stem_lower.startswith(("lrv_", "pro_lrv_")):
             return True
     return False
 
 
-def extract_date_from_xml(sidecars: Sequence[Path]) -> Optional[Tuple[datetime, str]]:
+def extract_date_from_xml(sidecars: Sequence[Path]) -> tuple[datetime, str] | None:
     """Extract shoot date from associated camera XML or XMP sidecars."""
     priority_tags = {
         "creationdate": 0,
@@ -899,7 +891,7 @@ def extract_date_from_xml(sidecars: Sequence[Path]) -> Optional[Tuple[datetime, 
         "recorddate": 3,
         "shootdate": 4,
     }
-    best: Optional[Tuple[int, datetime, str]] = None
+    best: tuple[int, datetime, str] | None = None
 
     for path in sidecars:
         if path.suffix.lower() not in {".xml", ".xmp"}:
@@ -939,7 +931,7 @@ def extract_date_from_xml(sidecars: Sequence[Path]) -> Optional[Tuple[datetime, 
     return None
 
 
-def _parse_tiff_exif(f, tiff_start: int, file_size: int) -> Optional[datetime]:
+def _parse_tiff_exif(f: BinaryIO, tiff_start: int, file_size: int) -> datetime | None:
     """Parse EXIF DateTimeOriginal / CreateDate / DateTime from a TIFF/RAW header."""
     if tiff_start + 8 > file_size:
         return None
@@ -961,8 +953,8 @@ def _parse_tiff_exif(f, tiff_start: int, file_size: int) -> Optional[datetime]:
     if magic not in {42, 0x0055, 0x4F52, 0x5352}:
         return None
 
-    def read_ifd(ifd_rel_offset: int) -> Dict[int, Tuple[int, int, bytes]]:
-        entries: Dict[int, Tuple[int, int, bytes]] = {}
+    def read_ifd(ifd_rel_offset: int) -> dict[int, tuple[int, int, bytes]]:
+        entries: dict[int, tuple[int, int, bytes]] = {}
         pos = tiff_start + ifd_rel_offset
         if pos < tiff_start or pos + 2 > file_size:
             return entries
@@ -980,7 +972,7 @@ def _parse_tiff_exif(f, tiff_start: int, file_size: int) -> Optional[datetime]:
             entries[tag] = (ftype, num_vals, val_bytes)
         return entries
 
-    def read_ascii(entry: Tuple[int, int, bytes]) -> Optional[str]:
+    def read_ascii(entry: tuple[int, int, bytes]) -> str | None:
         ftype, num_vals, val_bytes = entry
         if ftype != 2 or num_vals == 0 or num_vals > 64:
             return None
@@ -1022,7 +1014,7 @@ def _parse_tiff_exif(f, tiff_start: int, file_size: int) -> Optional[datetime]:
     return None
 
 
-def extract_date_from_photo_exif(photo_path: Path) -> Optional[Tuple[datetime, str]]:
+def extract_date_from_photo_exif(photo_path: Path) -> tuple[datetime, str] | None:
     """Extract shoot date from JPEG or TIFF-based RAW EXIF headers without external tools."""
     ext = photo_path.suffix.lower()
     try:
@@ -1075,7 +1067,7 @@ def extract_date_from_photo_exif(photo_path: Path) -> Optional[Tuple[datetime, s
     return None
 
 
-def _iter_mp4_boxes(f, start: int, end: int):
+def _iter_mp4_boxes(f: BinaryIO, start: int, end: int) -> Iterator[tuple[bytes, int, int]]:
     """Yield (box_type, payload_start, box_end) for ISO BMFF / QuickTime boxes."""
     pos = start
     while pos + 8 <= end:
@@ -1103,7 +1095,7 @@ def _iter_mp4_boxes(f, start: int, end: int):
         pos = box_end
 
 
-def _parse_qt_data_box_text(f, start: int, end: int) -> Optional[str]:
+def _parse_qt_data_box_text(f: BinaryIO, start: int, end: int) -> str | None:
     """Read UTF-8 text from an ilst item containing a 'data' child box."""
     for box_type, p_start, p_end in _iter_mp4_boxes(f, start, end):
         if box_type == b"data" and p_end - p_start > 8:
@@ -1113,7 +1105,7 @@ def _parse_qt_data_box_text(f, start: int, end: int) -> Optional[str]:
     return None
 
 
-def _parse_qt_meta_creationdate(f, meta_start: int, meta_end: int) -> Optional[datetime]:
+def _parse_qt_meta_creationdate(f: BinaryIO, meta_start: int, meta_end: int) -> datetime | None:
     """Parse com.apple.quicktime.creationdate or ©day from a QuickTime/MP4 meta box."""
     if meta_end - meta_start < 12:
         return None
@@ -1122,8 +1114,8 @@ def _parse_qt_meta_creationdate(f, meta_start: int, meta_end: int) -> Optional[d
     peek = f.read(8)
     child_start = meta_start if peek[4:8] in {b"hdlr", b"keys", b"ilst"} else meta_start + 4
 
-    keys_map: Dict[int, str] = {}
-    ilst_range: Optional[Tuple[int, int]] = None
+    keys_map: dict[int, str] = {}
+    ilst_range: tuple[int, int] | None = None
 
     for box_type, p_start, p_end in _iter_mp4_boxes(f, child_start, meta_end):
         if box_type == b"keys" and p_end - p_start >= 8:
@@ -1147,7 +1139,7 @@ def _parse_qt_meta_creationdate(f, meta_start: int, meta_end: int) -> Optional[d
     if not ilst_range:
         return None
 
-    day_dt: Optional[datetime] = None
+    day_dt: datetime | None = None
     for box_type, p_start, p_end in _iter_mp4_boxes(f, ilst_range[0], ilst_range[1]):
         if box_type == b"\xa9day":
             text = _parse_qt_data_box_text(f, p_start, p_end)
@@ -1168,12 +1160,12 @@ def _parse_qt_meta_creationdate(f, meta_start: int, meta_end: int) -> Optional[d
     return day_dt
 
 
-def extract_date_from_mp4(video_path: Path) -> Optional[Tuple[datetime, str]]:
+def extract_date_from_mp4(video_path: Path) -> tuple[datetime, str] | None:
     """Extract shoot date from MP4/MOV/M4V/INSV container metadata without external tools."""
     try:
         file_size = video_path.stat().st_size
         with video_path.open("rb") as f:
-            moov_range: Optional[Tuple[int, int]] = None
+            moov_range: tuple[int, int] | None = None
             for box_type, p_start, p_end in _iter_mp4_boxes(f, 0, file_size):
                 if box_type == b"moov":
                     moov_range = (p_start, p_end)
@@ -1182,8 +1174,8 @@ def extract_date_from_mp4(video_path: Path) -> Optional[Tuple[datetime, str]]:
             if not moov_range:
                 return None
 
-            mvhd_dt: Optional[datetime] = None
-            udta_dt: Optional[datetime] = None
+            mvhd_dt: datetime | None = None
+            udta_dt: datetime | None = None
 
             for box_type, p_start, p_end in _iter_mp4_boxes(f, moov_range[0], moov_range[1]):
                 if box_type == b"meta":
@@ -1233,7 +1225,7 @@ def extract_date_from_mp4(video_path: Path) -> Optional[Tuple[datetime, str]]:
     return None
 
 
-def _read_ebml_vint(f, keep_marker: bool) -> Optional[Tuple[int, int, bool]]:
+def _read_ebml_vint(f: BinaryIO, keep_marker: bool) -> tuple[int, int, bool] | None:
     """Read an EBML variable-length integer. Returns (value, byte_length, is_unknown)."""
     first_byte = f.read(1)
     if not first_byte:
@@ -1263,7 +1255,7 @@ def _read_ebml_vint(f, keep_marker: bool) -> Optional[Tuple[int, int, bool]]:
     return val, length, is_unknown
 
 
-def extract_date_from_mkv(video_path: Path) -> Optional[Tuple[datetime, str]]:
+def extract_date_from_mkv(video_path: Path) -> tuple[datetime, str] | None:
     """Extract DateUTC from MKV/WebM Matroska Segment -> Info without external tools."""
     try:
         file_size = video_path.stat().st_size
@@ -1343,7 +1335,7 @@ def extract_date_from_mkv(video_path: Path) -> Optional[Tuple[datetime, str]]:
     return None
 
 
-def extract_date_from_external_tools(media_path: Path, is_photo: bool = False) -> Optional[Tuple[datetime, str]]:
+def extract_date_from_external_tools(media_path: Path, is_photo: bool = False) -> tuple[datetime, str] | None:
     """Fallback to exiftool, sips (photos), or ffprobe (videos)."""
     if _EXIFTOOL_PATH:
         try:
@@ -1362,6 +1354,7 @@ def extract_date_from_external_tools(media_path: Path, is_photo: bool = False) -
                 capture_output=True,
                 text=True,
                 timeout=10,
+                check=False,
             )
             for line in proc.stdout.splitlines():
                 dt = parse_date_string(line)
@@ -1377,6 +1370,7 @@ def extract_date_from_external_tools(media_path: Path, is_photo: bool = False) -
                 capture_output=True,
                 text=True,
                 timeout=10,
+                check=False,
             )
             for line in proc.stdout.splitlines():
                 if "creation:" in line and "<nil>" not in line:
@@ -1403,6 +1397,7 @@ def extract_date_from_external_tools(media_path: Path, is_photo: bool = False) -
                 capture_output=True,
                 text=True,
                 timeout=10,
+                check=False,
             )
             for line in proc.stdout.splitlines():
                 dt = parse_date_string(line)
@@ -1414,7 +1409,7 @@ def extract_date_from_external_tools(media_path: Path, is_photo: bool = False) -
     return None
 
 
-def extract_date_from_mdls(media_path: Path) -> Optional[Tuple[datetime, str]]:
+def extract_date_from_mdls(media_path: Path) -> tuple[datetime, str] | None:
     """Query macOS Spotlight kMDItemContentCreationDate (note: may reflect file birthtime)."""
     if not _MDLS_PATH:
         return None
@@ -1424,6 +1419,7 @@ def extract_date_from_mdls(media_path: Path) -> Optional[Tuple[datetime, str]]:
             capture_output=True,
             text=True,
             timeout=5,
+            check=False,
         )
         raw = proc.stdout.strip()
         if raw and raw != "(null)":
@@ -1435,7 +1431,7 @@ def extract_date_from_mdls(media_path: Path) -> Optional[Tuple[datetime, str]]:
     return None
 
 
-def extract_date_from_filename(path: Path) -> Optional[Tuple[datetime, str]]:
+def extract_date_from_filename(path: Path) -> tuple[datetime, str] | None:
     """Extract a calendar date from the filename stem (YYYY-MM-DD, YYYYMMDD, MM-DD-YYYY, etc.)."""
     stem = path.stem
     for pattern in (FILENAME_YMD_DELIM_RE, FILENAME_YMD_COMPACT_RE, FILENAME_MDY_DELIM_RE):
@@ -1452,7 +1448,7 @@ def extract_date_from_filename(path: Path) -> Optional[Tuple[datetime, str]]:
     return None
 
 
-def extract_date_from_filesystem(path: Path) -> Tuple[datetime, str]:
+def extract_date_from_filesystem(path: Path) -> tuple[datetime, str]:
     """Final fallback: earliest valid filesystem timestamp (birthtime vs mtime)."""
     st = path.stat()
     mtime = st.st_mtime
@@ -1464,9 +1460,9 @@ def extract_date_from_filesystem(path: Path) -> Tuple[datetime, str]:
 
 def choose_shoot_date(
     media_path: Path,
-    embedded: Optional[Tuple[datetime, str]],
+    embedded: tuple[datetime, str] | None,
     date_priority: str = "auto",
-) -> Tuple[datetime, str]:
+) -> tuple[datetime, str]:
     """Combine embedded metadata, filename date, mdls, and filesystem created/modified time."""
     filename_date = extract_date_from_filename(media_path)
 
@@ -1485,7 +1481,7 @@ def choose_shoot_date(
         return extract_date_from_mdls(media_path) or extract_date_from_filesystem(media_path)
 
     if date_priority == "earliest":
-        candidates: List[Tuple[datetime, str]] = []
+        candidates: list[tuple[datetime, str]] = []
         if embedded:
             candidates.append(embedded)
         if filename_date:
@@ -1519,9 +1515,9 @@ def get_video_shoot_date(
     video_path: Path,
     sidecars: Sequence[Path],
     date_priority: str = "auto",
-) -> Tuple[datetime, str]:
+) -> tuple[datetime, str]:
     """Determine when a video was shot using metadata, filename date, and created time."""
-    embedded: Optional[Tuple[datetime, str]] = extract_date_from_xml(sidecars)
+    embedded: tuple[datetime, str] | None = extract_date_from_xml(sidecars)
 
     if not embedded:
         ext = video_path.suffix.lower()
@@ -1540,9 +1536,9 @@ def get_photo_shoot_date(
     photo_path: Path,
     sidecars: Sequence[Path],
     date_priority: str = "auto",
-) -> Tuple[datetime, str]:
+) -> tuple[datetime, str]:
     """Determine when a photo was shot using EXIF/metadata, filename date, and created time."""
-    embedded: Optional[Tuple[datetime, str]] = extract_date_from_photo_exif(photo_path)
+    embedded: tuple[datetime, str] | None = extract_date_from_photo_exif(photo_path)
 
     if not embedded:
         embedded = extract_date_from_xml(sidecars)
@@ -1701,12 +1697,12 @@ def discover_media(
     include_videos: bool,
     include_photos: bool,
     include_extras: bool,
-    on_progress: Optional[Callable[[int, int, int, int, str], None]] = None,
-) -> Tuple[List[Path], List[Path], Dict[str, List[Path]]]:
+    on_progress: Callable[[int, int, int, int, str], None] | None = None,
+) -> tuple[list[Path], list[Path], dict[str, list[Path]]]:
     """Find configured media files under source_dir while skipping hidden files and exclude_dirs."""
-    videos: List[Path] = []
-    photos: List[Path] = []
-    extras: Dict[str, List[Path]] = {t.key: [] for t in config.extra_types}
+    videos: list[Path] = []
+    photos: list[Path] = []
+    extras: dict[str, list[Path]] = {t.key: [] for t in config.extra_types}
     extra_count = 0
 
     video_exts = config.all_video_extensions
@@ -1753,7 +1749,7 @@ def discover_media(
         if on_progress:
             on_progress(dirs_scanned, len(videos), len(photos), extra_count, display_dir)
 
-        kept_dirs: List[str] = []
+        kept_dirs: list[str] = []
         for d in sorted(dirs):
             if d.startswith("."):
                 continue
@@ -1773,7 +1769,7 @@ def discover_media(
     return videos, photos, extras
 
 
-def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="./import_media.py",
         description=(
@@ -1940,7 +1936,7 @@ def format_bytes(num_bytes: float) -> str:
 
 def format_duration(seconds: float) -> str:
     """Format seconds as MM:SS or H:MM:SS."""
-    secs = max(0, int(round(seconds)))
+    secs = max(0, round(seconds))
     hours, rem = divmod(secs, 3600)
     minutes, secs = divmod(rem, 60)
     if hours:
@@ -1959,7 +1955,7 @@ def truncate_ansi(text: str, max_width: int) -> str:
     if visible_len(text) <= max_width:
         return text
 
-    out: List[str] = []
+    out: list[str] = []
     vis = 0
     limit = max(1, max_width - 1)
     i = 0
@@ -2071,13 +2067,13 @@ def move_file_with_progress(
 
 def print_type_counts(
     theme: Theme,
-    items_by_category: Dict[str, Counter],
+    items_by_category: dict[str, Counter[str]],
     title: str,
     total_files: int,
     total_bytes: int,
     category_order: Sequence[str] = CATEGORY_ORDER,
-    copied_by_cat: Optional[Counter] = None,
-    skipped_by_cat: Optional[Counter] = None,
+    copied_by_cat: Counter[str] | None = None,
+    skipped_by_cat: Counter[str] | None = None,
 ) -> None:
     """Render a clean breakdown of file counts by media category and uppercase extension."""
     header_stats = f"{total_files} file{'s' if total_files != 1 else ''} · {format_bytes(total_bytes)}"
@@ -2111,6 +2107,8 @@ def print_type_counts(
         print(f"  {label} {count_str}  {detail}")
 
 
+
+
 class StatusSpinner:
     """Single-line animated spinner for filesystem crawling and metadata reading."""
 
@@ -2121,14 +2119,19 @@ class StatusSpinner:
         self.last_draw = 0.0
         self.active = False
 
-    def __enter__(self) -> "StatusSpinner":
+    def __enter__(self) -> Self:
         if self.enabled:
             sys.stdout.write("\x1b[?25l")
             sys.stdout.flush()
             self.active = True
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
         if self.enabled and self.active:
             sys.stdout.write("\r\x1b[2K\x1b[?25h")
             sys.stdout.flush()
@@ -2174,11 +2177,11 @@ class TransferUI:
         self.spinner_idx = 0
 
         self.scroll_lines = 8
-        self.history: Deque[str] = deque(maxlen=self.scroll_lines)
-        self.active_line: Optional[str] = None
+        self.history: deque[str] = deque(maxlen=self.scroll_lines)
+        self.active_line: str | None = None
         self.drawn_height = 0
 
-    def __enter__(self) -> "TransferUI":
+    def __enter__(self) -> Self:
         if self.live:
             term = shutil.get_terminal_size(fallback=(100, 24))
             self.scroll_lines = max(1, min(8, self.total_files, term.lines - 10))
@@ -2188,7 +2191,12 @@ class TransferUI:
             self.render(force=True)
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
         if self.live:
             if exc_type is None:
                 self.active_line = None
@@ -2202,7 +2210,7 @@ class TransferUI:
         rel_dest: Path,
         file_done: int,
         file_total: int,
-        verb: Optional[str] = None,
+        verb: str | None = None,
     ) -> None:
         if not self.live:
             return
@@ -2285,7 +2293,7 @@ class TransferUI:
 
         stats = " " + self.theme.dim(" · ").join(parts)
         bar_width = max(12, min(36, cols - visible_len(stats) - 4))
-        filled = int(round(bar_width * ratio))
+        filled = round(bar_width * ratio)
         bar_fill = "█" * filled
         bar_empty = "░" * (bar_width - filled)
         bar_color = self.theme.green if ratio >= 1.0 else self.theme.cyan
@@ -2309,7 +2317,7 @@ class TransferUI:
         top_border = self.theme.dim("┌─") + self.theme.bold(title_text) + self.theme.dim("─" * top_fill + "┐")
         bottom_border = self.theme.dim("└" + "─" * max(0, cols - 3) + "┘")
 
-        visible_entries: List[str] = list(self.history)
+        visible_entries: list[str] = list(self.history)
         if self.active_line is not None:
             if len(visible_entries) >= self.scroll_lines:
                 visible_entries = visible_entries[-(self.scroll_lines - 1) :]
@@ -2317,7 +2325,7 @@ class TransferUI:
         else:
             visible_entries = visible_entries[-self.scroll_lines :]
 
-        lines: List[str] = [top_border]
+        lines: list[str] = [top_border]
         for idx in range(self.scroll_lines):
             content = visible_entries[idx] if idx < len(visible_entries) else ""
             clipped = truncate_ansi(content, inner_width)
@@ -2326,7 +2334,7 @@ class TransferUI:
         lines.append(bottom_border)
         lines.append(self._build_progress_line(cols))
 
-        buf: List[str] = []
+        buf: list[str] = []
         if self.drawn_height > 0:
             buf.append(f"\x1b[{self.drawn_height}A")
         for ln in lines:
@@ -2336,7 +2344,7 @@ class TransferUI:
         sys.stdout.flush()
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
 
     project_dir = args.project.expanduser().resolve()
@@ -2368,7 +2376,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         config = load_config(args.config, project_dir)
-    except (FileNotFoundError, ValueError, OSError) as exc:
+    except (FileNotFoundError, TypeError, ValueError, OSError) as exc:
         print(f"Error loading config: {exc}", file=sys.stderr)
         return 1
 
@@ -2383,7 +2391,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         return 1
 
-    valid_sources: List[Path] = []
+    valid_sources: list[Path] = []
     for src in args.sources:
         resolved = src.expanduser().resolve()
         if not resolved.is_dir():
@@ -2405,21 +2413,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     include_photos = not args.videos_only
     include_extras = not args.videos_only and not args.photos_only
 
-    all_videos: List[Path] = []
-    all_photos: List[Path] = []
-    all_extras: Dict[str, List[Path]] = {t.key: [] for t in config.extra_types}
-    bundles: List[List[PlannedTransfer]] = []
-    seen_files: Set[Path] = set()
+    all_videos: list[Path] = []
+    all_photos: list[Path] = []
+    all_extras: dict[str, list[Path]] = {t.key: [] for t in config.extra_types}
+    bundles: list[list[PlannedTransfer]] = []
+    seen_files: set[Path] = set()
 
     def add_planned_bundle(
         primary: Path,
-        sidecars: List[Path],
+        sidecars: list[Path],
         dest_dir: Path,
         primary_category: str,
         shoot_dt: datetime,
         date_source: str,
     ) -> None:
-        bundle_items: List[PlannedTransfer] = []
+        bundle_items: list[PlannedTransfer] = []
         for idx, fpath in enumerate([primary] + sidecars):
             seen_files.add(fpath)
             try:
@@ -2452,12 +2460,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 base_phs = len(all_photos)
                 base_ext = sum(len(v) for v in all_extras.values())
 
-                def on_crawl(dirs_n: int, vids_n: int, phs_n: int, ext_n: int, current_dir: str) -> None:
+                def on_crawl(
+                    dirs_n: int,
+                    vids_n: int,
+                    phs_n: int,
+                    ext_n: int,
+                    current_dir: str,
+                    b_dirs: int = base_dirs,
+                    b_vids: int = base_vids,
+                    b_phs: int = base_phs,
+                    b_ext: int = base_ext,
+                ) -> None:
                     nonlocal total_dirs
-                    total_dirs = base_dirs + dirs_n
-                    v_tot = base_vids + vids_n
-                    p_tot = base_phs + phs_n
-                    e_tot = base_ext + ext_n
+                    total_dirs = b_dirs + dirs_n
+                    v_tot = b_vids + vids_n
+                    p_tot = b_phs + phs_n
+                    e_tot = b_ext + ext_n
                     stats = f"{total_dirs} dir{'s' if total_dirs != 1 else ''}"
                     if include_videos:
                         stats += f" · {v_tot} video{'s' if v_tot != 1 else ''}"
@@ -2487,7 +2505,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             total_extras = sum(len(v) for v in all_extras.values())
             if all_videos or all_photos or total_extras:
                 # Group sibling photo stems by directory so Live Photo .aae/.xmp sidecars stay with the photo
-                photo_stems_by_dir: Dict[Path, Set[str]] = {}
+                photo_stems_by_dir: dict[Path, set[str]] = {}
                 for ph in all_photos:
                     photo_stems_by_dir.setdefault(ph.parent, set()).add(ph.stem.lower())
 
@@ -2518,7 +2536,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     sibling_photo_stems = photo_stems_by_dir.get(video.parent, set())
                     sidecars = [
                         s
-                        for s in find_video_sidecars(video, sibling_photo_stems, allowed_extensions=all_video_sidecar_exts)
+                        for s in find_video_sidecars(
+                            video,
+                            sibling_photo_stems,
+                            allowed_extensions=all_video_sidecar_exts,
+                        )
                         if s not in seen_files
                     ]
                     shoot_dt, date_source = get_video_shoot_date(video, sidecars, date_priority=date_priority)
@@ -2604,10 +2626,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif sort_order == "date":
         bundles.sort(key=lambda b: (b[0].shoot_dt.replace(tzinfo=None), b[0].src.name.lower()))
 
-    plan: List[PlannedTransfer] = [item for bundle in bundles for item in bundle]
+    plan: list[PlannedTransfer] = [item for bundle in bundles for item in bundle]
 
     # Compute upfront counts by category & extension
-    planned_by_cat: Dict[str, Counter] = {}
+    planned_by_cat: dict[str, Counter[str]] = {}
     for item in plan:
         planned_by_cat.setdefault(item.category, Counter())[item.ext] += 1
 
@@ -2617,7 +2639,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     cat_order = config.category_order
 
     # Header & upfront breakdown
-    mode_tags: List[str] = []
+    mode_tags: list[str] = []
     if args.dry_run:
         mode_tags.append(theme.yellow("[DRY RUN]"))
     if args.force:
@@ -2641,8 +2663,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     resumed_count = 0
     skipped_count = 0
     renamed_count = 0
-    copied_by_cat: Counter = Counter()
-    skipped_by_cat: Counter = Counter()
+    copied_by_cat: Counter[str] = Counter()
+    skipped_by_cat: Counter[str] = Counter()
 
     start_time = time.monotonic()
 
@@ -2676,7 +2698,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     ui.add_completed("skip", item.src.name, rel_dest, "(already exists)")
                     continue
 
-                extra_parts: List[str] = []
+                extra_parts: list[str] = []
                 if args.verbose and item.is_primary:
                     extra_parts.append(f"[{item.shoot_dt.strftime('%Y-%m-%d')} via {item.date_source}]")
                 if action == "resume":
@@ -2707,11 +2729,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 ui.set_active(item.src.name, rel_dest, file_done, item.size, verb=active_verb)
                 ui.render(force=True)
 
-                def on_chunk(nbytes: int) -> None:
+                def on_chunk(
+                    nbytes: int,
+                    fname: str = item.src.name,
+                    rdest: Path = rel_dest,
+                    fsize: int = item.size,
+                    verb: str = active_verb,
+                ) -> None:
                     nonlocal file_done
                     file_done += nbytes
                     ui.advance_bytes(nbytes, transferred=True)
-                    ui.set_active(item.src.name, rel_dest, file_done, item.size, verb=active_verb)
+                    ui.set_active(fname, rdest, file_done, fsize, verb=verb)
                     ui.render()
 
                 if args.move:

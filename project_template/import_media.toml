@@ -18,9 +18,9 @@
 
 # General import behavior (CLI flags override these settings when passed).
 [general]
-date_priority = "auto"   # auto | filename | metadata | earliest
-sort_order = "smallest"     # smallest | largest | date | default (bundle transfer order)
-recursive = true        # Search subdirectories inside source folders
+date_priority = "auto"  # auto | filename | metadata | earliest
+sort_order = "smallest"  # smallest | largest | date | default (bundle transfer order)
+recursive = true  # Search subdirectories inside source folders
 
 # Standard video clips (cameras, drones, phones, screen recordings) and their sidecars.
 [types.video]
@@ -28,14 +28,47 @@ label = "Videos"
 destination = "01_source_files/00_video"
 folder_format = "{month}/{day}"
 extensions = [
-    ".3gp", ".avi", ".braw", ".crm", ".flv", ".m2ts", ".m4v", ".mkv",
-    ".mov", ".mp4", ".mpeg", ".mpg", ".mts", ".mxf", ".r3d", ".webm",
-    ".wmv",
+  ".3gp",
+  ".avi",
+  ".braw",
+  ".crm",
+  ".flv",
+  ".m2ts",
+  ".m4v",
+  ".mkv",
+  ".mov",
+  ".mp4",
+  ".mpeg",
+  ".mpg",
+  ".mts",
+  ".mxf",
+  ".r3d",
+  ".webm",
+  ".wmv",
 ]
 sidecar_extensions = [
-    ".aae", ".ale", ".ass", ".bim", ".cpi", ".cube", ".edl", ".gyro",
-    ".insprj", ".json", ".lrf", ".lrv", ".md5", ".nfo", ".ppn", ".smi",
-    ".srt", ".ssa", ".thm", ".vtt", ".xml", ".xmp",
+  ".aae",
+  ".ale",
+  ".ass",
+  ".bim",
+  ".cpi",
+  ".cube",
+  ".edl",
+  ".gyro",
+  ".insprj",
+  ".json",
+  ".lrf",
+  ".lrv",
+  ".md5",
+  ".nfo",
+  ".ppn",
+  ".smi",
+  ".srt",
+  ".ssa",
+  ".thm",
+  ".vtt",
+  ".xml",
+  ".xmp",
 ]
 
 # 360° video clips (e.g. Insta360 .insv, dual-lens clips, and LRV/INSPRJ sidecars).
@@ -57,13 +90,42 @@ label = "Photos"
 destination = "01_source_files/02_photo"
 folder_format = "{month}/{day}/{file_type}"
 extensions = [
-    ".avif", ".bmp", ".gif", ".heic", ".heif", ".jpeg", ".jpg", ".png",
-    ".psd", ".tif", ".tiff", ".webp",
+  ".avif",
+  ".bmp",
+  ".gif",
+  ".heic",
+  ".heif",
+  ".jpeg",
+  ".jpg",
+  ".png",
+  ".psd",
+  ".tif",
+  ".tiff",
+  ".webp",
 ]
 raw_extensions = [
-    ".3fr", ".arw", ".cr2", ".cr3", ".crw", ".dng", ".erf", ".gpr",
-    ".iiq", ".insp", ".mrw", ".nef", ".nrw", ".orf", ".pef", ".raf",
-    ".raw", ".rw2", ".sr2", ".srf", ".srw", ".x3f",
+  ".3fr",
+  ".arw",
+  ".cr2",
+  ".cr3",
+  ".crw",
+  ".dng",
+  ".erf",
+  ".gpr",
+  ".iiq",
+  ".insp",
+  ".mrw",
+  ".nef",
+  ".nrw",
+  ".orf",
+  ".pef",
+  ".raf",
+  ".raw",
+  ".rw2",
+  ".sr2",
+  ".srf",
+  ".srw",
+  ".x3f",
 ]
 sidecar_extensions = [".aae", ".cos", ".dop", ".json", ".on1", ".pp3", ".xml", ".xmp"]
 
