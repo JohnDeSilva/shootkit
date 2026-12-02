@@ -62,35 +62,35 @@ While crawling source folders and reading metadata, a live spinner shows progres
 ⠸ Reading metadata… 45/82 · DSC00123.ARW
 ```
 
-During the transfer, `import_media.py` displays file counts by type, a scrolling activity feed of recent and currently copying files, and a real-time byte/file progress bar:
+During the transfer, `import_media.py` displays live per-type completed counts and sizes, a scrolling activity feed of recent and currently copying files, and a real-time byte/file progress bar:
 
 ```text
 shootkit · import_media
 Project: /Users/sadmin/my_project
+Config:  import_media.toml
 
-Found (20 files · 18.42 GB)
-  Videos         2  (MKV: 1, MP4: 1)
-  360 Videos     1  (INSV: 1)
-  Photos        10  (ARW: 5, JPG: 5)
-  Metadata       7  (LRV: 1, XML: 1, XMP: 5)
+  Videos          1/2    4.20 GB / 8.50 GB    (MKV: 1/1 · 2.10 GB, MP4: 0/1 · 6.40 GB)
+  360 Videos      0/1        0 B / 6.20 GB    (INSV: 0/1 · 6.20 GB)
+  Photos        10/10    3.42 GB / 3.42 GB    (ARW: 5/5 · 3.10 GB, JPG: 5/5 · 327.7 MB)
+  Metadata        6/7   256.0 KB / 300.0 KB   (LRV: 0/1 · 44.0 KB, XML: 1/1 · 2.1 KB, XMP: 5/5 · 253.9 KB)
 
 ┌─ Copying Files ──────────────────────────────────────────────────────────────┐
-│ ✓ COPY  C0001.MP4 -> 01_source_files/00_video/10/23/C0001.MP4                │
-│ ✓ COPY  C0001M01.XML -> 01_source_files/00_video/10/23/C0001M01.XML          │
-│ · SKIP  DSC00123.ARW -> 01_source_files/02_photo/10/23/ARW/DSC00123.ARW      │
-│ ⠋ COPY  VID_20261023_143210_00_001.insv -> 01_source_files/03_360_vi… (64%)  │
+│ ✓ COPY   C0001.MP4 -> 01_source_files/00_video/10/23/C0001.MP4               │
+│ ✓ COPY   C0001M01.XML -> 01_source_files/00_video/10/23/C0001M01.XML         │
+│ · SKIP   DSC00123.ARW -> 01_source_files/02_photo/10/23/ARW/DSC00123.ARW     │
+│ ⠋ COPY   VID_20261023_143210_00_001.insv -> 01_source_files/03_360_v… (64%)  │
 └──────────────────────────────────────────────────────────────────────────────┘
-[████████████████████░░░░░░░░░░]  68.4% · 12/20 files · 12.60 GB/18.42 GB · 412.0 MB/s · 00:31
+[████████████████████░░░░░░░░░░]  68.4% · 17/20 files · 12.60 GB/18.42 GB · 412.0 MB/s · 00:31
 ```
 
-When finished, it prints a summary broken down by media type and extension:
+When finished, it prints a summary broken down by media type, completed count, size, and extension:
 
 ```text
-Summary (copied 19 · skipped 1 · in 00:44)
-  Videos      2 copied               (MKV: 1, MP4: 1)
-  360 Videos  1 copied               (INSV: 1)
-  Photos      9 copied, 1 skipped    (ARW: 5, JPG: 5)
-  Metadata    7 copied               (LRV: 1, XML: 1, XMP: 5)
+Summary (copied 19 · skipped 1 · 18.42 GB · in 00:44)
+  Videos          2/2    8.50 GB  2 copied               (MKV: 1/1 · 2.10 GB, MP4: 1/1 · 6.40 GB)
+  360 Videos      1/1    6.20 GB  1 copied               (INSV: 1/1 · 6.20 GB)
+  Photos        10/10    3.42 GB  9 copied, 1 skipped    (ARW: 5/5 · 3.10 GB, JPG: 5/5 · 327.7 MB)
+  Metadata        7/7   300.0 KB  7 copied               (LRV: 1/1 · 44.0 KB, XML: 1/1 · 2.1 KB, XMP: 5/5 · 253.9 KB)
 ```
 
 ### Arguments

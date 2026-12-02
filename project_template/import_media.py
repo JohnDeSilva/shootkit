@@ -2067,17 +2067,33 @@ def move_file_with_progress(
     src.unlink()
 
 
+def _format_ext_breakdown(
+    ext_counts: Counter[str],
+    ext_bytes: Counter[str],
+    done_ext_counts: Counter[str] | None = None,
+) -> str:
+    """Format per-extension counts and sizes, e.g. 'ARW: 5/5 · 3.10 GB, JPG: 5/5 · 327.7 MB'."""
+    parts: list[str] = []
+    for ext, total in sorted(ext_counts.items()):
+        size_str = format_bytes(ext_bytes.get(ext, 0))
+        if done_ext_counts is not None:
+            done = done_ext_counts.get(ext, 0)
+            parts.append(f"{ext}: {done}/{total} · {size_str}")
+        else:
+            parts.append(f"{ext}: {total} · {size_str}")
+    return ", ".join(parts)
+
+
 def print_type_counts(
     theme: Theme,
     items_by_category: dict[str, Counter[str]],
+    bytes_by_category: dict[str, Counter[str]],
     title: str,
     total_files: int,
     total_bytes: int,
     category_order: Sequence[str] = CATEGORY_ORDER,
-    copied_by_cat: Counter[str] | None = None,
-    skipped_by_cat: Counter[str] | None = None,
 ) -> None:
-    """Render a clean breakdown of file counts by media category and uppercase extension."""
+    """Render a clean breakdown of file counts and sizes by media category and extension."""
     header_stats = f"{total_files} file{'s' if total_files != 1 else ''} · {format_bytes(total_bytes)}"
     print(f"{theme.bold(title)} {theme.dim(f'({header_stats})')}")
 
@@ -2092,21 +2108,16 @@ def print_type_counts(
         ext_counts = items_by_category.get(cat)
         if not ext_counts:
             continue
+        ext_bytes = bytes_by_category.get(cat, Counter())
         cat_total = sum(ext_counts.values())
-        ext_summary = ", ".join(f"{ext}: {cnt}" for ext, cnt in sorted(ext_counts.items()))
+        cat_bytes = sum(ext_bytes.values())
+        ext_summary = _format_ext_breakdown(ext_counts, ext_bytes)
         color_fn = cat_colors.get(cat, theme.cyan)
         label = color_fn(f"{cat:<11}")
         count_str = theme.bold(f"{cat_total:>4}")
-
-        detail_parts = [ext_summary]
-        if copied_by_cat is not None and skipped_by_cat is not None:
-            c_cnt = copied_by_cat.get(cat, 0)
-            s_cnt = skipped_by_cat.get(cat, 0)
-            if s_cnt > 0:
-                detail_parts.append(f"{c_cnt} copied, {s_cnt} skipped")
-
-        detail = theme.dim(f"({' · '.join(detail_parts)})")
-        print(f"  {label} {count_str}  {detail}")
+        size_str = f"{format_bytes(cat_bytes):>9}"
+        detail = theme.dim(f"({ext_summary})")
+        print(f"  {label} {count_str}  {size_str}  {detail}")
 
 
 
@@ -2155,7 +2166,7 @@ class StatusSpinner:
 
 
 class TransferUI:
-    """Live terminal dashboard with a scrolling file feed and byte/file progress bar."""
+    """Live terminal dashboard with per-type counts/sizes, scrolling file feed, and progress bar."""
 
     def __init__(
         self,
@@ -2164,16 +2175,24 @@ class TransferUI:
         total_bytes: int,
         live: bool,
         op_verb: str,
+        planned_by_cat: dict[str, Counter[str]],
+        planned_bytes_by_cat: dict[str, Counter[str]],
+        category_order: Sequence[str],
     ) -> None:
         self.theme = theme
         self.total_files = max(1, total_files)
         self.total_bytes = total_bytes
         self.live = live
         self.op_verb = op_verb
+        self.planned_by_cat = planned_by_cat
+        self.planned_bytes_by_cat = planned_bytes_by_cat
+        self.active_categories = [c for c in category_order if planned_by_cat.get(c)]
 
         self.completed_files = 0
         self.completed_bytes = 0
         self.transferred_bytes = 0
+        self.done_files_by_cat: dict[str, Counter[str]] = {c: Counter() for c in self.active_categories}
+        self.done_bytes_by_cat: Counter[str] = Counter()
         self.start_time = time.monotonic()
         self.last_draw = 0.0
         self.spinner_idx = 0
@@ -2186,7 +2205,8 @@ class TransferUI:
     def __enter__(self) -> Self:
         if self.live:
             term = shutil.get_terminal_size(fallback=(100, 24))
-            self.scroll_lines = max(1, min(8, self.total_files, term.lines - 10))
+            overhead = len(self.active_categories) + 8
+            self.scroll_lines = max(1, min(8, self.total_files, term.lines - overhead))
             self.history = deque(maxlen=self.scroll_lines)
             sys.stdout.write("\x1b[?25l")
             sys.stdout.flush()
@@ -2267,10 +2287,47 @@ class TransferUI:
         else:
             print(line)
 
-    def advance_bytes(self, delta: int, transferred: bool = True) -> None:
+    def mark_file_done(self, category: str, ext: str) -> None:
+        self.completed_files += 1
+        self.done_files_by_cat.setdefault(category, Counter())[ext] += 1
+
+    def advance_bytes(self, delta: int, category: str = "", transferred: bool = True) -> None:
         self.completed_bytes += delta
+        if category:
+            self.done_bytes_by_cat[category] += delta
         if transferred:
             self.transferred_bytes += delta
+
+    def _build_category_lines(self, cols: int) -> list[str]:
+        cat_colors = {
+            "Videos": self.theme.cyan,
+            "360 Videos": self.theme.magenta,
+            "Photos": self.theme.green,
+            "Metadata": self.theme.yellow,
+        }
+        rows: list[str] = []
+        for cat in self.active_categories:
+            ext_counts = self.planned_by_cat[cat]
+            ext_bytes = self.planned_bytes_by_cat.get(cat, Counter())
+            done_exts = self.done_files_by_cat.get(cat, Counter())
+            cat_total = sum(ext_counts.values())
+            cat_done = sum(done_exts.values())
+            cat_total_bytes = sum(ext_bytes.values())
+            cat_done_bytes = min(cat_total_bytes, self.done_bytes_by_cat.get(cat, 0))
+
+            color_fn = cat_colors.get(cat, self.theme.cyan)
+            label = color_fn(f"{cat:<11}")
+            count_raw = f"{cat_done}/{cat_total}"
+            count_str = (
+                self.theme.bold_green(f"{count_raw:>7}")
+                if cat_done >= cat_total
+                else self.theme.bold(f"{count_raw:>7}")
+            )
+            size_str = f"{format_bytes(cat_done_bytes):>9} / {format_bytes(cat_total_bytes):<9}"
+            ext_summary = _format_ext_breakdown(ext_counts, ext_bytes, done_ext_counts=done_exts)
+            row = f"  {label} {count_str}  {size_str}  {self.theme.dim(f'({ext_summary})')}"
+            rows.append(truncate_ansi(row, cols - 1))
+        return rows
 
     def _build_progress_line(self, cols: int) -> str:
         if self.total_bytes > 0:
@@ -2327,7 +2384,7 @@ class TransferUI:
         else:
             visible_entries = visible_entries[-self.scroll_lines :]
 
-        lines: list[str] = [top_border]
+        lines: list[str] = [*self._build_category_lines(cols), "", top_border]
         for idx in range(self.scroll_lines):
             content = visible_entries[idx] if idx < len(visible_entries) else ""
             clipped = truncate_ansi(content, inner_width)
@@ -2630,10 +2687,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     plan: list[PlannedTransfer] = [item for bundle in bundles for item in bundle]
 
-    # Compute upfront counts by category & extension
+    # Compute upfront counts and sizes by category & extension
     planned_by_cat: dict[str, Counter[str]] = {}
+    planned_bytes_by_cat: dict[str, Counter[str]] = {}
     for item in plan:
         planned_by_cat.setdefault(item.category, Counter())[item.ext] += 1
+        planned_bytes_by_cat.setdefault(item.category, Counter())[item.ext] += item.size
 
     total_files = len(plan)
     total_bytes = sum(item.size for item in plan)
@@ -2658,8 +2717,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         print(f"{theme.dim('Config: ')} defaults")
     print()
-    print_type_counts(theme, planned_by_cat, "Found", total_files, total_bytes, category_order=cat_order)
-    print()
+    if not use_live_ui:
+        print_type_counts(
+            theme,
+            planned_by_cat,
+            planned_bytes_by_cat,
+            "Found",
+            total_files,
+            total_bytes,
+            category_order=cat_order,
+        )
+        print()
 
     copied_count = 0
     resumed_count = 0
@@ -2667,6 +2735,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     renamed_count = 0
     copied_by_cat: Counter[str] = Counter()
     skipped_by_cat: Counter[str] = Counter()
+    done_ext_by_cat: dict[str, Counter[str]] = {}
 
     start_time = time.monotonic()
 
@@ -2677,6 +2746,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             total_bytes=total_bytes,
             live=use_live_ui,
             op_verb=op_verb,
+            planned_by_cat=planned_by_cat,
+            planned_bytes_by_cat=planned_bytes_by_cat,
+            category_order=cat_order,
         ) as ui:
             for item in plan:
                 res = resolve_destination_path(item.src, item.dest_dir, force=args.force)
@@ -2693,8 +2765,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 stray_part.unlink()
                     skipped_count += 1
                     skipped_by_cat[item.category] += 1
-                    ui.completed_files += 1
-                    ui.advance_bytes(item.size, transferred=False)
+                    done_ext_by_cat.setdefault(item.category, Counter())[item.ext] += 1
+                    ui.mark_file_done(item.category, item.ext)
+                    ui.advance_bytes(item.size, category=item.category, transferred=False)
                     ui.add_completed("skip", item.src.name, rel_dest, "(already exists)")
                     continue
 
@@ -2715,15 +2788,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if action == "resume":
                         resumed_count += 1
                     copied_by_cat[item.category] += 1
-                    ui.completed_files += 1
-                    ui.advance_bytes(item.size, transferred=True)
+                    done_ext_by_cat.setdefault(item.category, Counter())[item.ext] += 1
+                    ui.mark_file_done(item.category, item.ext)
+                    ui.advance_bytes(item.size, category=item.category, transferred=True)
                     ui.add_completed(action, item.src.name, rel_dest, extra_str)
                     continue
 
                 item.dest_dir.mkdir(parents=True, exist_ok=True)
                 file_done = res.resume_offset
                 if res.resume_offset > 0:
-                    ui.advance_bytes(res.resume_offset, transferred=False)
+                    ui.advance_bytes(res.resume_offset, category=item.category, transferred=False)
 
                 active_verb = "RESUME" if action == "resume" else ("FORCE" if action == "force" else op_verb)
                 ui.set_active(item.src.name, rel_dest, file_done, item.size, verb=active_verb)
@@ -2735,10 +2809,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     rdest: Path = rel_dest,
                     fsize: int = item.size,
                     verb: str = active_verb,
+                    cat: str = item.category,
                 ) -> None:
                     nonlocal file_done
                     file_done += nbytes
-                    ui.advance_bytes(nbytes, transferred=True)
+                    ui.advance_bytes(nbytes, category=cat, transferred=True)
                     ui.set_active(fname, rdest, file_done, fsize, verb=verb)
                     ui.render()
 
@@ -2764,7 +2839,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if action == "resume":
                     resumed_count += 1
                 copied_by_cat[item.category] += 1
-                ui.completed_files += 1
+                done_ext_by_cat.setdefault(item.category, Counter())[item.ext] += 1
+                ui.mark_file_done(item.category, item.ext)
                 ui.add_completed(action, item.src.name, rel_dest, extra_str)
     except KeyboardInterrupt:
         print(
@@ -2785,6 +2861,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     summary_parts.append(f"skipped {skipped_count}")
     if renamed_count:
         summary_parts.append(f"renamed {renamed_count}")
+    summary_parts.append(format_bytes(total_bytes))
     if not args.dry_run:
         summary_parts.append(f"in {format_duration(elapsed)}")
 
@@ -2793,11 +2870,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         ext_counts = planned_by_cat.get(cat)
         if not ext_counts:
             continue
-        ext_summary = ", ".join(f"{ext}: {cnt}" for ext, cnt in sorted(ext_counts.items()))
+        ext_bytes = planned_bytes_by_cat.get(cat, Counter())
+        done_exts = done_ext_by_cat.get(cat, Counter())
+        cat_total = sum(ext_counts.values())
+        cat_done = sum(done_exts.values())
+        cat_size = format_bytes(sum(ext_bytes.values()))
+        ext_summary = _format_ext_breakdown(ext_counts, ext_bytes, done_ext_counts=done_exts)
         c_cnt = copied_by_cat.get(cat, 0)
         s_cnt = skipped_by_cat.get(cat, 0)
         status_bits = f"{c_cnt} {verb_past}" + (f", {s_cnt} skipped" if s_cnt else "")
-        print(f"  {cat:<11} {status_bits:<22} {theme.dim(f'({ext_summary})')}")
+        count_col = f"{cat_done}/{cat_total}"
+        print(f"  {cat:<11} {count_col:>7}  {cat_size:>9}  {status_bits:<22} {theme.dim(f'({ext_summary})')}")
 
     return 0
 

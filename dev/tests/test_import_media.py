@@ -440,6 +440,10 @@ class TestLivePtyDisplay(ImportMediaTestBase):
         clean = ANSI_RE.sub("", raw).replace("\r", "")
         self.assertNotIn("ETA", clean)
         self.assertIn("100.0%", clean)
+        # Live per-type completed counts and sizes appear in the dashboard and summary
+        self.assertIn("MP4: 1/1 · 1.0 MB", clean)
+        self.assertIn("ARW: 1/1 · 250.0 KB", clean)
+        self.assertIn("1/1", clean)
         idx = clean.rfind("┌─ Copying Files")
         self.assertGreaterEqual(idx, 0)
         box_lines = [ln for ln in clean[idx:].splitlines() if ln.startswith(("┌", "│", "└"))]
