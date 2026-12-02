@@ -20,6 +20,7 @@ import errno
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -156,11 +157,144 @@ VALID_FOLDER_PLACEHOLDERS: set[str] = {"year", "month", "day", "date", "file_typ
 DEFAULT_CONFIG_NAME = "import_media.toml"
 
 
-def _normalize_extensions(exts: Sequence[str]) -> set[str]:
+def _format_errno(exc: OSError) -> str:
+    """Format an OSError with its exception class, errno code/name, and OS message."""
+    err_no = exc.errno
+    err_msg = exc.strerror or str(exc)
+    if err_no is not None:
+        err_name = errno.errorcode.get(err_no)
+        code_str = f"errno {err_no} {err_name}" if err_name else f"errno {err_no}"
+        return f"{type(exc).__name__} ({code_str}): {err_msg}"
+    return f"{type(exc).__name__}: {err_msg}"
+
+
+def _hint_for_os_error(exc: OSError) -> str | None:
+    """Return an actionable troubleshooting hint for common filesystem/OS errors."""
+    err_no = exc.errno
+    if err_no in {errno.EPERM, errno.EACCES}:
+        return (
+            "Check read/write permissions, macOS locked flags (`chflags -R nouchg <path>`), "
+            "volume ownership, and macOS System Settings > Privacy & Security > Files & Folders."
+        )
+    if err_no == errno.ENOSPC:
+        return (
+            "Destination volume is out of free disk space. "
+            "Free up space and re-run the same command to resume."
+        )
+    if err_no == errno.EROFS:
+        return (
+            "Destination filesystem is mounted read-only "
+            "(check the drive/SD card write-protect switch or remount read-write)."
+        )
+    if err_no == errno.ENOENT:
+        return (
+            "A file or drive disappeared mid-transfer "
+            "(check if an external drive or network share disconnected, then re-run to resume)."
+        )
+    if err_no in {errno.EIO, errno.ENXIO, getattr(errno, "ESTALE", -1)}:
+        return (
+            "I/O or disconnected volume error — check cables, SD card reader, "
+            "or NAS connection, then re-run to resume."
+        )
+    if err_no == errno.ENAMETOOLONG:
+        return "Path exceeds filesystem length limits (shorten destination or folder_format in import_media.toml)."
+    if err_no == errno.EINVAL:
+        return (
+            "The destination filesystem (e.g. exFAT/FAT32) may reject characters "
+            "in the filename (such as ':', '?', '*', '<', '>', '|') or path."
+        )
+    if err_no == getattr(errno, "EDQUOT", -1):
+        return "Disk quota exceeded on the destination volume."
+    if err_no in {errno.EISDIR, errno.ENOTDIR}:
+        return "A path component conflicts between a file and a folder at the destination."
+    return None
+
+
+class ImportMediaError(Exception):
+    """Structured user-facing error with operation context, paths, OS reason, and hint."""
+
+    def __init__(
+        self,
+        operation: str,
+        reason: str,
+        *,
+        src: Path | None = None,
+        dst: Path | None = None,
+        staging: Path | None = None,
+        hint: str | None = None,
+        completed_files: int = 0,
+    ) -> None:
+        self.operation = operation
+        self.reason = reason
+        self.src = src
+        self.dst = dst
+        self.staging = staging
+        self.hint = hint
+        self.completed_files = completed_files
+        super().__init__(self.format_message())
+
+    def format_message(self, theme: Theme | None = None) -> str:
+        header = f"Error while {self.operation}:"
+        if theme is not None:
+            header = theme.red(header)
+
+        rows: list[tuple[str, str]] = []
+        if self.src is not None:
+            rows.append(("Source:", str(self.src)))
+        if self.dst is not None:
+            rows.append(("Destination:", str(self.dst)))
+        if self.staging is not None:
+            rows.append(("Staging:", str(self.staging)))
+        rows.append(("Reason:", self.reason))
+        if self.hint:
+            rows.append(("Hint:", self.hint))
+
+        width = max(len(lbl) for lbl, _ in rows)
+        lines = [header]
+        for lbl, val in rows:
+            padded = f"{lbl:<{width}}"
+            styled_lbl = theme.dim(padded) if theme is not None else padded
+            lines.append(f"  {styled_lbl} {val}")
+        return "\n".join(lines)
+
+
+def _os_error(
+    operation: str,
+    exc: OSError,
+    *,
+    src: Path | None = None,
+    dst: Path | None = None,
+    staging: Path | None = None,
+    hint: str | None = None,
+) -> ImportMediaError:
+    """Wrap an OSError in an ImportMediaError with formatted errno details and a hint."""
+    return ImportMediaError(
+        operation=operation,
+        reason=_format_errno(exc),
+        src=src,
+        dst=dst,
+        staging=staging,
+        hint=hint if hint is not None else _hint_for_os_error(exc),
+    )
+
+
+def _normalize_extensions(exts: Any, *, field_name: str = "extensions", cfg_path: Path | None = None) -> set[str]:
     """Normalize extension strings to lowercase with a leading dot (e.g. 'MP4' -> '.mp4')."""
+    if isinstance(exts, (str, bytes)) or not isinstance(exts, Sequence):
+        loc = f" in {cfg_path}" if cfg_path is not None else ""
+        raise TypeError(
+            f"Invalid {field_name}{loc}: expected a TOML array of strings "
+            f'(e.g. [".mp4", ".mov"]), got {type(exts).__name__} ({exts!r}).'
+        )
     result: set[str] = set()
     for raw in exts:
-        s = str(raw).strip().lower()
+        if not isinstance(raw, str):
+            loc = f" in {cfg_path}" if cfg_path is not None else ""
+            raise TypeError(
+                f"Invalid entry {raw!r} in {field_name}{loc}: expected string extensions "
+                f"(got {type(raw).__name__})."
+            )
+        s = raw.strip().lower()
         if not s:
             continue
         if not s.startswith("."):
@@ -549,6 +683,25 @@ def render_default_toml() -> str:
     )
 
 
+def _require_toml_bool(val: Any, field_name: str, cfg_path: Path) -> bool:
+    if not isinstance(val, bool):
+        raise TypeError(
+            f"Invalid {field_name} ({val!r}) in {cfg_path}: "
+            f"expected a TOML boolean (true or false, without quotes), got {type(val).__name__}."
+        )
+    return val
+
+
+def _require_toml_str(val: Any, field_name: str, cfg_path: Path, *, allow_empty: bool = True) -> str:
+    if not isinstance(val, str):
+        raise TypeError(
+            f"Invalid {field_name} ({val!r}) in {cfg_path}: expected a string, got {type(val).__name__}."
+        )
+    if not allow_empty and not val.strip():
+        raise ValueError(f"Invalid {field_name} in {cfg_path}: value must not be empty.")
+    return val
+
+
 def load_config(explicit_path: Path | None, project_dir: Path) -> ImportConfig:
     """Load import_media.toml from --config, <project>, or script directory, falling back to defaults."""
     cfg = default_config()
@@ -556,8 +709,20 @@ def load_config(explicit_path: Path | None, project_dir: Path) -> ImportConfig:
     resolved_cfg: Path | None = None
     if explicit_path is not None:
         candidate = explicit_path.expanduser().resolve()
+        if candidate.is_dir():
+            raise ImportMediaError(
+                operation="loading config file",
+                src=candidate,
+                reason="Path is a directory, not a TOML config file.",
+                hint=f"Pass a file path such as {candidate / DEFAULT_CONFIG_NAME}.",
+            )
         if not candidate.is_file():
-            raise FileNotFoundError(f"Config file not found: {explicit_path}")
+            raise ImportMediaError(
+                operation="loading config file",
+                src=candidate,
+                reason="Config file does not exist.",
+                hint="Check the path passed to -c / --config, or run './import_media.py --init-config' to create one.",
+            )
         resolved_cfg = candidate
     else:
         for candidate in (
@@ -571,79 +736,150 @@ def load_config(explicit_path: Path | None, project_dir: Path) -> ImportConfig:
     if resolved_cfg is None:
         return cfg
 
-    raw_text = resolved_cfg.read_text(encoding="utf-8")
-    data = parse_toml(raw_text)
+    try:
+        raw_text = resolved_cfg.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ImportMediaError(
+            operation="reading config file",
+            src=resolved_cfg,
+            reason=f"File is not valid UTF-8 text ({exc}).",
+            hint="Save the config file with UTF-8 encoding, or regenerate it with '--init-config --force'.",
+        ) from exc
+    except OSError as exc:
+        raise _os_error("reading config file", exc, src=resolved_cfg) from exc
+
+    try:
+        data = parse_toml(raw_text)
+    except (ValueError, TypeError) as exc:
+        raise ImportMediaError(
+            operation="parsing TOML config file",
+            src=resolved_cfg,
+            reason=str(exc),
+            hint="Fix the TOML syntax error, or run './import_media.py --init-config --force' to regenerate defaults.",
+        ) from exc
     cfg.config_path = resolved_cfg
 
     general = data.get("general", {})
-    if isinstance(general, dict):
-        if "date_priority" in general:
-            dp = str(general["date_priority"]).strip().lower()
-            if dp not in VALID_DATE_PRIORITIES:
-                raise ValueError(
-                    f"Invalid general.date_priority {dp!r} in {resolved_cfg} "
-                    f"(expected one of: {', '.join(sorted(VALID_DATE_PRIORITIES))})"
-                )
-            cfg.date_priority = dp
-        if "sort_order" in general:
-            so = str(general["sort_order"]).strip().lower()
-            if so not in VALID_SORT_ORDERS:
-                raise ValueError(
-                    f"Invalid general.sort_order {so!r} in {resolved_cfg} "
-                    f"(expected one of: {', '.join(sorted(VALID_SORT_ORDERS))})"
-                )
-            cfg.sort_order = so
-        if "recursive" in general:
-            cfg.recursive = bool(general["recursive"])
-        if "verbose" in general:
-            cfg.verbose = bool(general["verbose"])
-        if "scroll_lines" in general:
-            sl = general["scroll_lines"]
-            if isinstance(sl, bool) or not isinstance(sl, int) or sl < 1:
-                raise ValueError(f"Invalid general.scroll_lines {sl!r} in {resolved_cfg} (expected integer >= 1)")
-            cfg.scroll_lines = sl
+    if not isinstance(general, dict):
+        raise TypeError(
+            f"Invalid [general] section in {resolved_cfg}: expected a TOML table, got {type(general).__name__}."
+        )
+    if "date_priority" in general:
+        dp = _require_toml_str(general["date_priority"], "general.date_priority", resolved_cfg).strip().lower()
+        if dp not in VALID_DATE_PRIORITIES:
+            raise ValueError(
+                f"Invalid general.date_priority {dp!r} in {resolved_cfg} "
+                f"(expected one of: {', '.join(sorted(VALID_DATE_PRIORITIES))})."
+            )
+        cfg.date_priority = dp
+    if "sort_order" in general:
+        so = _require_toml_str(general["sort_order"], "general.sort_order", resolved_cfg).strip().lower()
+        if so not in VALID_SORT_ORDERS:
+            raise ValueError(
+                f"Invalid general.sort_order {so!r} in {resolved_cfg} "
+                f"(expected one of: {', '.join(sorted(VALID_SORT_ORDERS))})."
+            )
+        cfg.sort_order = so
+    if "recursive" in general:
+        cfg.recursive = _require_toml_bool(general["recursive"], "general.recursive", resolved_cfg)
+    if "verbose" in general:
+        cfg.verbose = _require_toml_bool(general["verbose"], "general.verbose", resolved_cfg)
+    if "scroll_lines" in general:
+        sl = general["scroll_lines"]
+        if isinstance(sl, bool) or not isinstance(sl, int) or sl < 1:
+            raise ValueError(
+                f"Invalid general.scroll_lines ({sl!r}) in {resolved_cfg}: expected an integer >= 1."
+            )
+        cfg.scroll_lines = sl
 
     types_tbl = data.get("types", {})
-    if isinstance(types_tbl, dict):
-        builtin_map = {
-            "video": cfg.video,
-            "video_360": cfg.video_360,
-            "photo": cfg.photo,
-        }
-        for key, section in types_tbl.items():
-            if not isinstance(section, dict):
-                continue
-            if key in builtin_map:
-                t = builtin_map[key]
-                if "label" in section:
-                    t.label = str(section["label"])
-                if "destination" in section:
-                    t.destination = str(section["destination"]).strip("/")
-                if "folder_format" in section:
-                    t.folder_format = str(section["folder_format"]).strip()
-                if "extensions" in section:
-                    t.extensions = _normalize_extensions(section["extensions"])
-                if "raw_extensions" in section:
-                    t.raw_extensions = _normalize_extensions(section["raw_extensions"])
-                if "sidecar_extensions" in section:
-                    t.sidecar_extensions = _normalize_extensions(section["sidecar_extensions"])
-                if "detect_insta360_naming" in section:
-                    t.detect_insta360_naming = bool(section["detect_insta360_naming"])
-            else:
-                if "destination" not in section or "extensions" not in section:
-                    raise ValueError(
-                        f"Custom type 'types.{key}' in {resolved_cfg} must define 'destination' and 'extensions'."
-                    )
-                extra = MediaTypeConfig(
-                    key=key,
-                    label=str(section.get("label", key.replace("_", " ").title())),
-                    destination=str(section["destination"]).strip("/"),
-                    folder_format=str(section.get("folder_format", "{month}/{day}")).strip(),
-                    extensions=_normalize_extensions(section["extensions"]),
-                    raw_extensions=_normalize_extensions(section.get("raw_extensions", [])),
-                    sidecar_extensions=_normalize_extensions(section.get("sidecar_extensions", [])),
+    if not isinstance(types_tbl, dict):
+        raise TypeError(
+            f"Invalid [types] section in {resolved_cfg}: expected a TOML table, got {type(types_tbl).__name__}."
+        )
+    builtin_map = {
+        "video": cfg.video,
+        "video_360": cfg.video_360,
+        "photo": cfg.photo,
+    }
+    for key, section in types_tbl.items():
+        if not isinstance(section, dict):
+            raise TypeError(
+                f"Invalid [types.{key}] section in {resolved_cfg}: "
+                f"expected a TOML table, got {type(section).__name__}."
+            )
+        if key in builtin_map:
+            t = builtin_map[key]
+            if "label" in section:
+                t.label = _require_toml_str(
+                    section["label"], f"types.{key}.label", resolved_cfg, allow_empty=False
+                ).strip()
+            if "destination" in section:
+                t.destination = _require_toml_str(
+                    section["destination"], f"types.{key}.destination", resolved_cfg, allow_empty=False
+                ).strip("/")
+            if "folder_format" in section:
+                t.folder_format = _require_toml_str(
+                    section["folder_format"], f"types.{key}.folder_format", resolved_cfg
+                ).strip()
+            if "extensions" in section:
+                t.extensions = _normalize_extensions(
+                    section["extensions"], field_name=f"types.{key}.extensions", cfg_path=resolved_cfg
                 )
-                cfg.extra_types.append(extra)
+            if "raw_extensions" in section:
+                t.raw_extensions = _normalize_extensions(
+                    section["raw_extensions"], field_name=f"types.{key}.raw_extensions", cfg_path=resolved_cfg
+                )
+            if "sidecar_extensions" in section:
+                t.sidecar_extensions = _normalize_extensions(
+                    section["sidecar_extensions"],
+                    field_name=f"types.{key}.sidecar_extensions",
+                    cfg_path=resolved_cfg,
+                )
+            if "detect_insta360_naming" in section:
+                t.detect_insta360_naming = _require_toml_bool(
+                    section["detect_insta360_naming"], f"types.{key}.detect_insta360_naming", resolved_cfg
+                )
+        else:
+            missing = [req for req in ("destination", "extensions") if req not in section]
+            if missing:
+                raise ValueError(
+                    f"Custom type [types.{key}] in {resolved_cfg} is missing required "
+                    f"key(s): {', '.join(missing)}."
+                )
+            label_val = (
+                _require_toml_str(section["label"], f"types.{key}.label", resolved_cfg, allow_empty=False).strip()
+                if "label" in section
+                else key.replace("_", " ").title()
+            )
+            dest_val = _require_toml_str(
+                section["destination"], f"types.{key}.destination", resolved_cfg, allow_empty=False
+            ).strip("/")
+            fmt_val = (
+                _require_toml_str(section["folder_format"], f"types.{key}.folder_format", resolved_cfg).strip()
+                if "folder_format" in section
+                else "{month}/{day}"
+            )
+            extra = MediaTypeConfig(
+                key=key,
+                label=label_val,
+                destination=dest_val,
+                folder_format=fmt_val,
+                extensions=_normalize_extensions(
+                    section["extensions"], field_name=f"types.{key}.extensions", cfg_path=resolved_cfg
+                ),
+                raw_extensions=_normalize_extensions(
+                    section.get("raw_extensions", []),
+                    field_name=f"types.{key}.raw_extensions",
+                    cfg_path=resolved_cfg,
+                ),
+                sidecar_extensions=_normalize_extensions(
+                    section.get("sidecar_extensions", []),
+                    field_name=f"types.{key}.sidecar_extensions",
+                    cfg_path=resolved_cfg,
+                ),
+            )
+            cfg.extra_types.append(extra)
 
     for t in cfg.all_types:
         validate_folder_format(t.folder_format, t.key)
@@ -1754,6 +1990,7 @@ def discover_media(
     include_photos: bool,
     include_extras: bool,
     on_progress: Callable[[int, int, int, int, str], None] | None = None,
+    warnings: list[str] | None = None,
 ) -> tuple[list[Path], list[Path], dict[str, list[Path]]]:
     """Find configured media files under source_dir while skipping hidden files and exclude_dirs."""
     videos: list[Path] = []
@@ -1786,14 +2023,30 @@ def discover_media(
         dirs_scanned = 1
         if on_progress:
             on_progress(dirs_scanned, len(videos), len(photos), extra_count, source_resolved.name)
-        for idx, entry in enumerate(sorted(source_resolved.iterdir(), key=lambda p: p.name.lower()), 1):
+        try:
+            entries = sorted(source_resolved.iterdir(), key=lambda p: p.name.lower())
+        except OSError as exc:
+            raise _os_error("scanning source folder", exc, src=source_resolved) from exc
+        for idx, entry in enumerate(entries, 1):
             if entry.is_file() and not entry.name.startswith("."):
                 classify_file(entry)
             if on_progress and idx % 25 == 0:
                 on_progress(dirs_scanned, len(videos), len(photos), extra_count, source_resolved.name)
         return videos, photos, extras
 
-    for root, dirs, files in os.walk(source_resolved, followlinks=False):
+    # Fail fast with a clear error if the top-level source directory itself cannot be read
+    try:
+        with os.scandir(source_resolved):
+            pass
+    except OSError as exc:
+        raise _os_error("scanning source folder", exc, src=source_resolved) from exc
+
+    def _on_walk_error(exc: OSError) -> None:
+        if warnings is not None:
+            err_path = exc.filename or str(source_resolved)
+            warnings.append(f"Skipped unreadable folder {err_path}: {_format_errno(exc)}")
+
+    for root, dirs, files in os.walk(source_resolved, followlinks=False, onerror=_on_walk_error):
         root_path = Path(root)
         dirs_scanned += 1
         try:
@@ -2042,6 +2295,46 @@ def truncate_ansi(text: str, max_width: int) -> str:
     return "".join(out)
 
 
+def _make_writable(path: Path) -> None:
+    """Best-effort clear of user-immutable/append BSD flags and read-only bits on a destination/staging file."""
+    try:
+        st = path.stat()
+    except OSError:
+        return
+
+    chflags = getattr(os, "chflags", None)
+    if callable(chflags):
+        lock_mask = int(getattr(stat, "UF_IMMUTABLE", 0)) | int(getattr(stat, "UF_APPEND", 0))
+        st_flags = int(getattr(st, "st_flags", 0))
+        if lock_mask and (st_flags & lock_mask):
+            with contextlib.suppress(OSError):
+                chflags(path, st_flags & ~lock_mask)
+
+    mode = stat.S_IMODE(st.st_mode)
+    if not (mode & stat.S_IWUSR):
+        with contextlib.suppress(OSError):
+            os.chmod(path, mode | stat.S_IWUSR)
+
+
+def _preserve_file_metadata(src: Path, dst: Path) -> None:
+    """Best-effort preservation of timestamps and mode bits without copying BSD lock flags (e.g. uchg).
+
+    Avoids shutil.copystat() copying UF_IMMUTABLE from SMB/NAS read-only files onto staging .part
+    files (which breaks os.replace and resumes) and avoids aborting transfers when external/exFAT/SMB
+    volumes reject utime or chmod.
+    """
+    try:
+        st = src.stat()
+    except OSError:
+        return
+
+    with contextlib.suppress(OSError):
+        os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+    with contextlib.suppress(OSError):
+        os.chmod(dst, stat.S_IMODE(st.st_mode) | stat.S_IWUSR)
+
+
 def copy_file_with_progress(
     src: Path,
     dst: Path,
@@ -2056,34 +2349,129 @@ def copy_file_with_progress(
     """
     chunk_size = 1024 * 1024
     part_path = get_part_path(dst)
-    src_size = src.stat().st_size
+    try:
+        src_size = src.stat().st_size
+    except OSError as exc:
+        raise _os_error("reading source file metadata", exc, src=src, dst=dst) from exc
 
     if promote_existing and dst.exists():
-        os.replace(dst, part_path)
+        _make_writable(dst)
+        try:
+            os.replace(dst, part_path)
+        except OSError as exc:
+            raise _os_error(
+                "staging existing partial destination file for resume",
+                exc,
+                src=src,
+                dst=dst,
+                staging=part_path,
+            ) from exc
+
+    if part_path.exists():
+        _make_writable(part_path)
 
     try:
         if resume_offset > 0 and resume_offset >= src_size and part_path.exists():
             # Already fully copied into .part prior to atomic rename
-            shutil.copystat(src, part_path)
-            os.replace(part_path, dst)
+            _preserve_file_metadata(src, part_path)
+            if dst.exists():
+                _make_writable(dst)
+            try:
+                os.replace(part_path, dst)
+            except OSError as exc:
+                raise _os_error(
+                    "finalizing resumed destination file",
+                    exc,
+                    src=src,
+                    dst=dst,
+                    staging=part_path,
+                ) from exc
             return
 
         is_resuming = resume_offset > 0 and part_path.exists()
         open_mode = "r+b" if is_resuming else "wb"
-        with src.open("rb") as fsrc, part_path.open(open_mode) as fdst:
-            if is_resuming:
-                fsrc.seek(resume_offset)
-                fdst.seek(resume_offset)
-                fdst.truncate(resume_offset)
-            while True:
-                buf = fsrc.read(chunk_size)
-                if not buf:
-                    break
-                fdst.write(buf)
-                on_chunk(len(buf))
+        bytes_written = resume_offset if is_resuming else 0
 
-        shutil.copystat(src, part_path)
-        os.replace(part_path, dst)
+        try:
+            fsrc = src.open("rb")
+        except OSError as exc:
+            raise _os_error("opening source file for reading", exc, src=src, dst=dst) from exc
+
+        with fsrc:
+            try:
+                fdst = part_path.open(open_mode)
+            except OSError as exc:
+                raise _os_error(
+                    "opening staging file for writing",
+                    exc,
+                    src=src,
+                    dst=dst,
+                    staging=part_path,
+                ) from exc
+
+            with fdst:
+                if is_resuming:
+                    try:
+                        fsrc.seek(resume_offset)
+                    except OSError as exc:
+                        raise _os_error(
+                            f"seeking source file to resume offset {format_bytes(resume_offset)}",
+                            exc,
+                            src=src,
+                            dst=dst,
+                            staging=part_path,
+                        ) from exc
+                    try:
+                        fdst.seek(resume_offset)
+                        fdst.truncate(resume_offset)
+                    except OSError as exc:
+                        raise _os_error(
+                            f"preparing staging file at resume offset {format_bytes(resume_offset)}",
+                            exc,
+                            src=src,
+                            dst=dst,
+                            staging=part_path,
+                        ) from exc
+
+                while True:
+                    try:
+                        buf = fsrc.read(chunk_size)
+                    except OSError as exc:
+                        raise _os_error(
+                            f"reading source file at offset {format_bytes(bytes_written)}",
+                            exc,
+                            src=src,
+                            dst=dst,
+                            staging=part_path,
+                        ) from exc
+                    if not buf:
+                        break
+                    try:
+                        fdst.write(buf)
+                    except OSError as exc:
+                        raise _os_error(
+                            f"writing staging file at offset {format_bytes(bytes_written)}",
+                            exc,
+                            src=src,
+                            dst=dst,
+                            staging=part_path,
+                        ) from exc
+                    bytes_written += len(buf)
+                    on_chunk(len(buf))
+
+        _preserve_file_metadata(src, part_path)
+        if dst.exists():
+            _make_writable(dst)
+        try:
+            os.replace(part_path, dst)
+        except OSError as exc:
+            raise _os_error(
+                "finalizing destination file",
+                exc,
+                src=src,
+                dst=dst,
+                staging=part_path,
+            ) from exc
     except BaseException:
         # Keep non-empty .part files so the next run can resume; remove empty 0-byte .part files
         with contextlib.suppress(OSError):
@@ -2106,7 +2494,7 @@ def move_file_with_progress(
             os.replace(src, dst)
         except OSError as exc:
             if exc.errno != errno.EXDEV:
-                raise
+                raise _os_error("moving file to destination", exc, src=src, dst=dst) from exc
         else:
             on_chunk(size)
             return
@@ -2117,7 +2505,19 @@ def move_file_with_progress(
         resume_offset=resume_offset,
         promote_existing=promote_existing,
     )
-    src.unlink()
+    try:
+        src.unlink()
+    except OSError as exc:
+        raise _os_error(
+            "removing source file after copy (--move)",
+            exc,
+            src=src,
+            dst=dst,
+            hint=(
+                "The file was copied to the destination, but the original source file could not be "
+                "removed (it may be read-only, locked with uchg, or on a read-only volume)."
+            ),
+        ) from exc
 
 
 def _format_ext_breakdown(
@@ -2467,13 +2867,22 @@ class TransferStats:
     done_ext_by_cat: dict[str, Counter[str]] = field(default_factory=dict)
 
 
-def handle_init_config(args: argparse.Namespace, project_dir: Path) -> int:
+def handle_init_config(args: argparse.Namespace, project_dir: Path, theme: Theme) -> int:
     """Write a commented default import_media.toml and return the CLI exit code."""
     target_cfg = (
         args.config.expanduser().resolve()
         if args.config is not None
         else (project_dir / DEFAULT_CONFIG_NAME)
     )
+    if target_cfg.is_dir():
+        err = ImportMediaError(
+            operation="creating default config file",
+            dst=target_cfg,
+            reason="Target path is a directory, not a file.",
+            hint=f"Pass a file path such as -c {target_cfg / DEFAULT_CONFIG_NAME}.",
+        )
+        print(err.format_message(theme), file=sys.stderr)
+        return 1
     if target_cfg.exists() and not args.force:
         print(
             f"Error: Config file already exists: {target_cfg}\n"
@@ -2481,8 +2890,17 @@ def handle_init_config(args: argparse.Namespace, project_dir: Path) -> int:
             file=sys.stderr,
         )
         return 1
-    target_cfg.parent.mkdir(parents=True, exist_ok=True)
-    target_cfg.write_text(render_default_toml(), encoding="utf-8")
+    try:
+        target_cfg.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        err = _os_error("creating config parent folder", exc, dst=target_cfg.parent)
+        print(err.format_message(theme), file=sys.stderr)
+        return 1
+    try:
+        target_cfg.write_text(render_default_toml(), encoding="utf-8")
+    except OSError as exc:
+        print(_os_error("writing default config file", exc, dst=target_cfg).format_message(theme), file=sys.stderr)
+        return 1
     print(f"Created default config: {target_cfg}")
     return 0
 
@@ -2499,6 +2917,7 @@ def collect_planned_bundles(
     include_extras: bool,
     theme: Theme,
     use_spinner: bool,
+    warnings: list[str] | None = None,
 ) -> list[list[PlannedTransfer]]:
     """Crawl source folders, pair sidecars via DirectorySidecarIndex, and build transfer bundles."""
     all_videos: list[Path] = []
@@ -2579,6 +2998,7 @@ def collect_planned_bundles(
                 include_photos=include_photos,
                 include_extras=include_extras,
                 on_progress=on_crawl if use_spinner else None,
+                warnings=warnings,
             )
             all_videos.extend(vids)
             all_photos.extend(phs)
@@ -2766,88 +3186,113 @@ def execute_plan(
         max_scroll_lines=scroll_lines,
     ) as ui:
         for item in plan:
-            res = resolve_destination_path(item.src, item.dest_dir, force=args.force, src_size=item.size)
-            dest_path = res.dest_path
-            action = res.action
-            rel_dest = dest_path.relative_to(project_dir)
+            try:
+                try:
+                    res = resolve_destination_path(item.src, item.dest_dir, force=args.force, src_size=item.size)
+                except OSError as exc:
+                    raise _os_error(
+                        "checking destination path",
+                        exc,
+                        src=item.src,
+                        dst=item.dest_dir / item.src.name,
+                    ) from exc
 
-            if action == "skip":
-                if not args.dry_run:
-                    stray_part = get_part_path(dest_path)
-                    if stray_part.exists():
-                        with contextlib.suppress(OSError):
-                            stray_part.unlink()
-                stats.skipped_count += 1
-                stats.skipped_by_cat[item.category] += 1
-                stats.done_ext_by_cat.setdefault(item.category, Counter())[item.ext] += 1
-                ui.mark_file_done(item.category, item.ext)
-                ui.advance_bytes(item.size, category=item.category, transferred=False)
-                ui.add_completed("skip", item.src.name, rel_dest, "(already exists)")
-                continue
+                dest_path = res.dest_path
+                action = res.action
+                try:
+                    rel_dest = dest_path.relative_to(project_dir)
+                except ValueError:
+                    rel_dest = dest_path
 
-            extra_parts: list[str] = []
-            if verbose and item.is_primary:
-                extra_parts.append(f"[{item.shoot_dt.strftime('%Y-%m-%d')} via {item.date_source}]")
-            if action == "resume":
-                extra_parts.append(f"(resumed from {format_bytes(res.resume_offset)})")
-            if action == "force" and res.overwrites:
-                extra_parts.append("(overwritten)")
-            if res.renamed:
-                extra_parts.append("(renamed)")
-                stats.renamed_count += 1
-            extra_str = " ".join(extra_parts)
+                if action == "skip":
+                    if not args.dry_run:
+                        stray_part = get_part_path(dest_path)
+                        if stray_part.exists():
+                            with contextlib.suppress(OSError):
+                                stray_part.unlink()
+                    stats.skipped_count += 1
+                    stats.skipped_by_cat[item.category] += 1
+                    stats.done_ext_by_cat.setdefault(item.category, Counter())[item.ext] += 1
+                    ui.mark_file_done(item.category, item.ext)
+                    ui.advance_bytes(item.size, category=item.category, transferred=False)
+                    ui.add_completed("skip", item.src.name, rel_dest, "(already exists)")
+                    continue
 
-            if args.dry_run:
-                stats.copied_count += 1
+                extra_parts: list[str] = []
+                if verbose and item.is_primary:
+                    extra_parts.append(f"[{item.shoot_dt.strftime('%Y-%m-%d')} via {item.date_source}]")
                 if action == "resume":
-                    stats.resumed_count += 1
-                stats.copied_by_cat[item.category] += 1
-                stats.done_ext_by_cat.setdefault(item.category, Counter())[item.ext] += 1
-                ui.mark_file_done(item.category, item.ext)
-                ui.advance_bytes(item.size, category=item.category, transferred=True)
-                ui.add_completed(action, item.src.name, rel_dest, extra_str)
-                continue
+                    extra_parts.append(f"(resumed from {format_bytes(res.resume_offset)})")
+                if action == "force" and res.overwrites:
+                    extra_parts.append("(overwritten)")
+                if res.renamed:
+                    extra_parts.append("(renamed)")
+                    stats.renamed_count += 1
+                extra_str = " ".join(extra_parts)
 
-            item.dest_dir.mkdir(parents=True, exist_ok=True)
-            file_done = res.resume_offset
-            if res.resume_offset > 0:
-                ui.advance_bytes(res.resume_offset, category=item.category, transferred=False)
+                if args.dry_run:
+                    stats.copied_count += 1
+                    if action == "resume":
+                        stats.resumed_count += 1
+                    stats.copied_by_cat[item.category] += 1
+                    stats.done_ext_by_cat.setdefault(item.category, Counter())[item.ext] += 1
+                    ui.mark_file_done(item.category, item.ext)
+                    ui.advance_bytes(item.size, category=item.category, transferred=True)
+                    ui.add_completed(action, item.src.name, rel_dest, extra_str)
+                    continue
 
-            active_verb = "RESUME" if action == "resume" else ("FORCE" if action == "force" else op_verb)
-            ui.set_active(item.src.name, rel_dest, file_done, item.size, verb=active_verb)
-            ui.render(force=True)
+                try:
+                    item.dest_dir.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    raise _os_error(
+                        "creating destination folder",
+                        exc,
+                        src=item.src,
+                        dst=item.dest_dir,
+                    ) from exc
 
-            def on_chunk(
-                nbytes: int,
-                fname: str = item.src.name,
-                rdest: Path = rel_dest,
-                fsize: int = item.size,
-                verb: str = active_verb,
-                cat: str = item.category,
-            ) -> None:
-                nonlocal file_done
-                file_done += nbytes
-                ui.advance_bytes(nbytes, category=cat, transferred=True)
-                ui.set_active(fname, rdest, file_done, fsize, verb=verb)
-                ui.render()
+                file_done = res.resume_offset
+                if res.resume_offset > 0:
+                    ui.advance_bytes(res.resume_offset, category=item.category, transferred=False)
 
-            if args.move:
-                move_file_with_progress(
-                    item.src,
-                    dest_path,
-                    item.size,
-                    on_chunk,
-                    resume_offset=res.resume_offset,
-                    promote_existing=res.promote_existing,
-                )
-            else:
-                copy_file_with_progress(
-                    item.src,
-                    dest_path,
-                    on_chunk,
-                    resume_offset=res.resume_offset,
-                    promote_existing=res.promote_existing,
-                )
+                active_verb = "RESUME" if action == "resume" else ("FORCE" if action == "force" else op_verb)
+                ui.set_active(item.src.name, rel_dest, file_done, item.size, verb=active_verb)
+                ui.render(force=True)
+
+                def on_chunk(
+                    nbytes: int,
+                    fname: str = item.src.name,
+                    rdest: Path = rel_dest,
+                    fsize: int = item.size,
+                    verb: str = active_verb,
+                    cat: str = item.category,
+                ) -> None:
+                    nonlocal file_done
+                    file_done += nbytes
+                    ui.advance_bytes(nbytes, category=cat, transferred=True)
+                    ui.set_active(fname, rdest, file_done, fsize, verb=verb)
+                    ui.render()
+
+                if args.move:
+                    move_file_with_progress(
+                        item.src,
+                        dest_path,
+                        item.size,
+                        on_chunk,
+                        resume_offset=res.resume_offset,
+                        promote_existing=res.promote_existing,
+                    )
+                else:
+                    copy_file_with_progress(
+                        item.src,
+                        dest_path,
+                        on_chunk,
+                        resume_offset=res.resume_offset,
+                        promote_existing=res.promote_existing,
+                    )
+            except ImportMediaError as exc:
+                exc.completed_files = stats.copied_count
+                raise
 
             stats.copied_count += 1
             if action == "resume":
@@ -2906,10 +3351,16 @@ def print_summary(
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
+    is_tty = sys.stdout.isatty()
+    use_color = is_tty and not args.plain and ("NO_COLOR" not in os.environ)
+    use_spinner = is_tty and not args.plain
+    use_live_ui = is_tty and not args.plain and not args.dry_run
+    theme = Theme(enabled=use_color)
+
     project_dir = args.project.expanduser().resolve()
 
     if args.init_config:
-        return handle_init_config(args, project_dir)
+        return handle_init_config(args, project_dir, theme)
 
     if not args.sources:
         print(
@@ -2918,10 +3369,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
 
+    if not project_dir.exists():
+        print(
+            f"Error: Project directory does not exist: {project_dir}\n"
+            "Pass an existing project folder with -p / --project, or run from inside a project folder.",
+            file=sys.stderr,
+        )
+        return 1
+    if not project_dir.is_dir():
+        print(
+            f"Error: Project path is not a directory: {project_dir}\n"
+            "Pass a project folder path to -p / --project.",
+            file=sys.stderr,
+        )
+        return 1
+
     try:
         config = load_config(args.config, project_dir)
-    except (FileNotFoundError, TypeError, ValueError, OSError) as exc:
+    except ImportMediaError as exc:
+        print(exc.format_message(theme), file=sys.stderr)
+        return 1
+    except (FileNotFoundError, TypeError, ValueError) as exc:
         print(f"Error loading config: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(_os_error("loading config", exc, src=args.config).format_message(theme), file=sys.stderr)
         return 1
 
     dest_roots = [project_dir / Path(t.destination) for t in config.all_types]
@@ -2938,8 +3410,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     valid_sources: list[Path] = []
     for src in args.sources:
         resolved = src.expanduser().resolve()
-        if not resolved.is_dir():
-            print(f"Error: Source folder does not exist or is not a directory: {src}", file=sys.stderr)
+        try:
+            exists = resolved.exists()
+            is_dir = resolved.is_dir()
+        except OSError as exc:
+            print(_os_error("accessing source path", exc, src=resolved).format_message(theme), file=sys.stderr)
+            return 1
+        if not exists:
+            detail = f"{src} (resolved to {resolved})" if str(src) != str(resolved) else str(src)
+            print(
+                f"Error: Source folder does not exist: {detail}\n"
+                "Check the path and make sure any external drive or network share is mounted.",
+                file=sys.stderr,
+            )
+            return 1
+        if not is_dir:
+            print(
+                f"Error: Source path is a file, not a folder: {src}\n"
+                f"Pass the containing folder instead (e.g. {resolved.parent}).",
+                file=sys.stderr,
+            )
             return 1
         valid_sources.append(resolved)
 
@@ -2949,15 +3439,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     verbose = args.verbose or config.verbose
     scroll_lines = args.scroll_lines if args.scroll_lines is not None else config.scroll_lines
     if scroll_lines < 1:
-        print("Error: --scroll-lines must be >= 1.", file=sys.stderr)
+        print(f"Error: --scroll-lines must be >= 1 (got {scroll_lines}).", file=sys.stderr)
         return 1
 
-    is_tty = sys.stdout.isatty()
-    use_color = is_tty and not args.plain and ("NO_COLOR" not in os.environ)
-    use_spinner = is_tty and not args.plain
-    use_live_ui = is_tty and not args.plain and not args.dry_run
-    theme = Theme(enabled=use_color)
-
+    scan_warnings: list[str] = []
     try:
         bundles = collect_planned_bundles(
             valid_sources=valid_sources,
@@ -2971,10 +3456,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             include_extras=not args.videos_only and not args.photos_only,
             theme=theme,
             use_spinner=use_spinner,
+            warnings=scan_warnings,
         )
     except KeyboardInterrupt:
         print(f"\n{theme.red('Cancelled by user.')}", file=sys.stderr)
         return 130
+    except ImportMediaError as exc:
+        print(f"\n{exc.format_message(theme)}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"\n{_os_error('scanning source folders', exc).format_message(theme)}", file=sys.stderr)
+        return 1
+
+    for warn in scan_warnings:
+        print(f"{theme.yellow('Warning:')} {warn}", file=sys.stderr)
 
     if not bundles:
         print("No media files found.")
@@ -3024,6 +3519,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 130
+    except ImportMediaError as exc:
+        print(f"\n{exc.format_message(theme)}", file=sys.stderr)
+        if exc.completed_files > 0:
+            verb_past = "moved" if args.move else "copied"
+            print(
+                theme.dim(
+                    f"Completed {exc.completed_files}/{total_files} file(s) ({verb_past}) before error. "
+                    "Re-run the same command after resolving the issue to resume."
+                ),
+                file=sys.stderr,
+            )
+        return 1
+    except OSError as exc:
+        print(f"\n{_os_error('transferring files', exc).format_message(theme)}", file=sys.stderr)
+        return 1
 
     print_summary(
         theme=theme,

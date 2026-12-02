@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import contextlib
+import importlib.util
 import os
 import pty
 import re
 import select
 import shutil
+import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE_DIR = REPO_ROOT / "project_template"
@@ -504,6 +509,174 @@ class TestScaleAndMoveAndEdgeCases(ImportMediaTestBase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertFalse(clip.exists())
         self.assertEqual((self.proj / "01_source_files/00_video/2026-10-23_clip.mp4").read_bytes(), b"move me")
+
+    def test_readonly_and_locked_files_and_utime_permission_error(self) -> None:
+        """Read-only/uchg source files, locked .part files, and EPERM on utime/chmod must not fail transfers."""
+        src = self.tmp_path / "nas_copy"
+        src.mkdir()
+
+        locked_src = src / "2026-10-23_locked.mp4"
+        locked_src.write_bytes(b"locked nas video")
+        orig_mtime = datetime(2026, 10, 23, 12, 0, 0).timestamp()
+        os.utime(locked_src, (orig_mtime, orig_mtime))
+        os.chmod(locked_src, 0o444)
+
+        resumed_src = src / "2026-10-23_stuck_part.mp4"
+        resumed_data = b"already 100 percent copied into part"
+        resumed_src.write_bytes(resumed_data)
+
+        dest_dir = self.proj / "01_source_files" / "00_video" / "10" / "23"
+        dest_dir.mkdir(parents=True)
+        stuck_part = dest_dir / ".2026-10-23_stuck_part.mp4.part"
+        stuck_part.write_bytes(resumed_data)
+        os.chmod(stuck_part, 0o444)
+
+        chflags = getattr(os, "chflags", None)
+        uf_immutable = int(getattr(stat, "UF_IMMUTABLE", 0))
+        locked_with_chflags = False
+        if callable(chflags) and uf_immutable:
+            try:
+                chflags(locked_src, uf_immutable)
+                chflags(stuck_part, uf_immutable)
+                locked_with_chflags = True
+            except OSError:
+                locked_with_chflags = False
+
+        try:
+            res = self.run_import(str(src))
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+            dst_locked = dest_dir / "2026-10-23_locked.mp4"
+            dst_resumed = dest_dir / "2026-10-23_stuck_part.mp4"
+            self.assertEqual(dst_locked.read_bytes(), b"locked nas video")
+            self.assertEqual(dst_resumed.read_bytes(), resumed_data)
+            self.assertFalse(stuck_part.exists())
+
+            # Destination preserves mtime, is user-writable, and is NOT locked with UF_IMMUTABLE
+            dst_stat = dst_locked.stat()
+            self.assertAlmostEqual(dst_stat.st_mtime, orig_mtime, delta=2.0)
+            self.assertTrue(bool(dst_stat.st_mode & stat.S_IWUSR))
+            if locked_with_chflags:
+                self.assertEqual(int(getattr(dst_stat, "st_flags", 0)) & uf_immutable, 0)
+        finally:
+            if locked_with_chflags and callable(chflags):
+                for p in (locked_src, stuck_part):
+                    if p.exists():
+                        chflags(p, 0)
+            for p in (locked_src, stuck_part):
+                if p.exists():
+                    os.chmod(p, 0o644)
+
+        # Simulate external/exFAT/SMB volume raising PermissionError on os.utime and os.chmod
+        spec = importlib.util.spec_from_file_location("import_media_mod", TEMPLATE_DIR / "import_media.py")
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+            eperm_src = src / "2026-10-23_eperm.mp4"
+            eperm_src.write_bytes(b"exfat eperm video")
+            eperm_dst = dest_dir / "2026-10-23_eperm.mp4"
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(
+                    mock.patch.object(mod.os, "utime", side_effect=PermissionError(1, "Operation not permitted"))
+                )
+                stack.enter_context(
+                    mock.patch.object(mod.os, "chmod", side_effect=PermissionError(1, "Operation not permitted"))
+                )
+                mod.copy_file_with_progress(eperm_src, eperm_dst, lambda _n: None)
+            self.assertEqual(eperm_dst.read_bytes(), b"exfat eperm video")
+        finally:
+            sys.modules.pop(spec.name, None)
+
+
+class TestDescriptiveErrors(ImportMediaTestBase):
+    def test_config_and_cli_validation_errors(self) -> None:
+        src = self.tmp_path / "src"
+        src.mkdir()
+
+        # Missing explicit config file
+        r_missing_cfg = self.run_import("-c", str(self.tmp_path / "nope.toml"), str(src))
+        self.assertEqual(r_missing_cfg.returncode, 1)
+        self.assertIn("Error while loading config file:", r_missing_cfg.stderr)
+        self.assertIn("Config file does not exist", r_missing_cfg.stderr)
+        self.assertIn("--init-config", r_missing_cfg.stderr)
+
+        # Invalid TOML syntax
+        bad_syntax = self.proj / "bad_syntax.toml"
+        bad_syntax.write_text("[general\nverbose = true\n", encoding="utf-8")
+        r_syntax = self.run_import("-c", str(bad_syntax), str(src))
+        self.assertEqual(r_syntax.returncode, 1)
+        self.assertIn("Error while parsing TOML config file:", r_syntax.stderr)
+        self.assertIn(str(bad_syntax), r_syntax.stderr)
+
+        # Quoted boolean rejected instead of silently treated as True
+        bad_bool = self.proj / "bad_bool.toml"
+        bad_bool.write_text('[general]\nverbose = "false"\n', encoding="utf-8")
+        r_bool = self.run_import("-c", str(bad_bool), str(src))
+        self.assertEqual(r_bool.returncode, 1)
+        self.assertIn("general.verbose", r_bool.stderr)
+        self.assertIn("TOML boolean", r_bool.stderr)
+
+        # String extensions rejected instead of iterating characters
+        bad_ext = self.proj / "bad_ext.toml"
+        bad_ext.write_text('[types.video]\nextensions = ".mp4"\n', encoding="utf-8")
+        r_ext = self.run_import("-c", str(bad_ext), str(src))
+        self.assertEqual(r_ext.returncode, 1)
+        self.assertIn("types.video.extensions", r_ext.stderr)
+        self.assertIn("TOML array of strings", r_ext.stderr)
+
+        # Passing a single file instead of a folder
+        single_file = src / "2026-10-23_clip.mp4"
+        single_file.write_bytes(b"mp4")
+        r_file = self.run_import(str(single_file))
+        self.assertEqual(r_file.returncode, 1)
+        self.assertIn("Source path is a file, not a folder", r_file.stderr)
+        self.assertIn(str(src), r_file.stderr)
+
+        # Missing --project directory
+        r_proj = self.run_import("-p", str(self.tmp_path / "no_such_project"), str(src))
+        self.assertEqual(r_proj.returncode, 1)
+        self.assertIn("Project directory does not exist", r_proj.stderr)
+
+    def test_transfer_permission_error_and_unreadable_subfolder_warning(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("Permission checks behave differently when running as root")
+
+        src = self.tmp_path / "nas"
+        blocked_sub = src / "restricted_sub"
+        blocked_sub.mkdir(parents=True)
+        (blocked_sub / "2026-10-23_hidden.mp4").write_bytes(b"secret")
+        readable_clip = src / "2026-10-23_ok.mp4"
+        readable_clip.write_bytes(b"ok video")
+
+        os.chmod(blocked_sub, 0o000)
+        try:
+            r_warn = self.run_import(str(src))
+            self.assertEqual(r_warn.returncode, 0, r_warn.stderr)
+            self.assertIn("Warning:", r_warn.stderr)
+            self.assertIn("Skipped unreadable folder", r_warn.stderr)
+            self.assertIn("restricted_sub", r_warn.stderr)
+            self.assertTrue((self.proj / "01_source_files/00_video/10/23/2026-10-23_ok.mp4").is_file())
+        finally:
+            os.chmod(blocked_sub, 0o755)
+
+        # Unreadable source file produces a clean structured error (no raw Python traceback)
+        src2 = self.tmp_path / "nas2"
+        src2.mkdir()
+        unreadable_clip = src2 / "2026-10-23_unreadable.mp4"
+        unreadable_clip.write_bytes(b"cannot read")
+        os.chmod(unreadable_clip, 0o000)
+        try:
+            r_err = self.run_import(str(src2))
+            self.assertEqual(r_err.returncode, 1)
+            self.assertNotIn("Traceback", r_err.stderr)
+            self.assertIn("Error while opening source file for reading:", r_err.stderr)
+            self.assertIn(str(unreadable_clip), r_err.stderr)
+            self.assertIn("PermissionError", r_err.stderr)
+            self.assertIn("Hint:", r_err.stderr)
+        finally:
+            os.chmod(unreadable_clip, 0o644)
 
 
 if __name__ == "__main__":
