@@ -112,6 +112,7 @@ Summary (copied 19 · skipped 1 · in 00:44)
 | `--videos-only` | `false` | Only import video files (regular + 360) and their sidecars. Mutually exclusive with `--photos-only`. |
 | `--photos-only` | `false` | Only import photo files and their sidecars. Mutually exclusive with `--videos-only`. |
 | `--date-priority MODE` | `auto` *(or config value)* | How to resolve shoot date when both filename date and metadata/created time exist: `auto`, `filename`, `metadata`, or `earliest`. |
+| `--sort ORDER` | `smallest` *(or config value)* | Bundle transfer order (primary file + sidecars kept together): `smallest`, `largest`, `date`, or `default`. |
 | `--plain` | `false` | Disable the live progress bar/spinner and print plain line-by-line output. |
 | `-v`, `--verbose` | `false` | Show the detected shoot date and metadata source for each media file. |
 | `-h`, `--help` | — | Show CLI help and exit. |

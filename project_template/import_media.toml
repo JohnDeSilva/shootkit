@@ -19,6 +19,7 @@
 # General import behavior (CLI flags override these settings when passed).
 [general]
 date_priority = "auto"   # auto | filename | metadata | earliest
+sort_order = "smallest"     # smallest | largest | date | default (bundle transfer order)
 recursive = true        # Search subdirectories inside source folders
 
 # Standard video clips (cameras, drones, phones, screen recordings) and their sidecars.

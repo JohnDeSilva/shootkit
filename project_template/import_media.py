@@ -147,6 +147,7 @@ VIDEO_360_METADATA_EXTENSIONS: Set[str] = {
 }
 
 VALID_DATE_PRIORITIES: Set[str] = {"auto", "filename", "metadata", "earliest"}
+VALID_SORT_ORDERS: Set[str] = {"smallest", "largest", "date", "default"}
 VALID_FOLDER_PLACEHOLDERS: Set[str] = {"year", "month", "day", "date", "file_type", "ext"}
 DEFAULT_CONFIG_NAME = "import_media.toml"
 
@@ -341,6 +342,7 @@ class MediaTypeConfig:
 @dataclass
 class ImportConfig:
     date_priority: str
+    sort_order: str
     recursive: bool
     video: MediaTypeConfig
     video_360: MediaTypeConfig
@@ -373,6 +375,7 @@ class ImportConfig:
 def default_config() -> ImportConfig:
     return ImportConfig(
         date_priority="auto",
+        sort_order="smallest",
         recursive=True,
         video=MediaTypeConfig(
             key="video",
@@ -495,6 +498,7 @@ def render_default_toml() -> str:
         "# General import behavior (CLI flags override these settings when passed).\n"
         "[general]\n"
         f'date_priority = "{cfg.date_priority}"   # auto | filename | metadata | earliest\n'
+        f'sort_order = "{cfg.sort_order}"     # smallest | largest | date | default (bundle transfer order)\n'
         f"recursive = {'true' if cfg.recursive else 'false'}        # Search subdirectories inside source folders\n"
         "\n"
         "# Standard video clips (cameras, drones, phones, screen recordings) and their sidecars.\n"
@@ -573,6 +577,14 @@ def load_config(explicit_path: Optional[Path], project_dir: Path) -> ImportConfi
                     f"(expected one of: {', '.join(sorted(VALID_DATE_PRIORITIES))})"
                 )
             cfg.date_priority = dp
+        if "sort_order" in general:
+            so = str(general["sort_order"]).strip().lower()
+            if so not in VALID_SORT_ORDERS:
+                raise ValueError(
+                    f"Invalid general.sort_order {so!r} in {resolved_cfg} "
+                    f"(expected one of: {', '.join(sorted(VALID_SORT_ORDERS))})"
+                )
+            cfg.sort_order = so
         if "recursive" in general:
             cfg.recursive = bool(general["recursive"])
 
@@ -1836,6 +1848,15 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--sort",
+        choices=("smallest", "largest", "date", "default"),
+        default=None,
+        help=(
+            "Transfer order for media bundles (primary + sidecars), overriding sort_order from config "
+            "(default: 'smallest')."
+        ),
+    )
+    parser.add_argument(
         "--plain",
         action="store_true",
         help="Disable live progress UI and print plain line-by-line output.",
@@ -2371,6 +2392,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         valid_sources.append(resolved)
 
     date_priority = args.date_priority or config.date_priority
+    sort_order = args.sort or config.sort_order
     recursive = False if args.no_recursive else config.recursive
 
     is_tty = sys.stdout.isatty()
@@ -2386,7 +2408,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     all_videos: List[Path] = []
     all_photos: List[Path] = []
     all_extras: Dict[str, List[Path]] = {t.key: [] for t in config.extra_types}
-    plan: List[PlannedTransfer] = []
+    bundles: List[List[PlannedTransfer]] = []
     seen_files: Set[Path] = set()
 
     def add_planned_bundle(
@@ -2397,13 +2419,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         shoot_dt: datetime,
         date_source: str,
     ) -> None:
+        bundle_items: List[PlannedTransfer] = []
         for idx, fpath in enumerate([primary] + sidecars):
             seen_files.add(fpath)
             try:
                 fsize = fpath.stat().st_size
             except OSError:
                 fsize = 0
-            plan.append(
+            bundle_items.append(
                 PlannedTransfer(
                     src=fpath,
                     dest_dir=dest_dir,
@@ -2415,6 +2438,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     date_source=date_source,
                 )
             )
+        if bundle_items:
+            bundles.append(bundle_items)
 
     try:
         with StatusSpinner(theme=theme, enabled=use_spinner) as spinner:
@@ -2568,9 +2593,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"\n{theme.red('Cancelled by user.')}", file=sys.stderr)
         return 130
 
-    if not plan:
+    if not bundles:
         print("No media files found.")
         return 0
+
+    if sort_order == "smallest":
+        bundles.sort(key=lambda b: (sum(item.size for item in b), b[0].src.name.lower()))
+    elif sort_order == "largest":
+        bundles.sort(key=lambda b: (-sum(item.size for item in b), b[0].src.name.lower()))
+    elif sort_order == "date":
+        bundles.sort(key=lambda b: (b[0].shoot_dt.replace(tzinfo=None), b[0].src.name.lower()))
+
+    plan: List[PlannedTransfer] = [item for bundle in bundles for item in bundle]
 
     # Compute upfront counts by category & extension
     planned_by_cat: Dict[str, Counter] = {}
