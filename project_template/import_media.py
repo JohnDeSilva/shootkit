@@ -25,10 +25,15 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 from collections import Counter, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
+
+try:
+    import tomllib as _tomllib  # Python 3.11+
+except ImportError:
+    _tomllib = None  # type: ignore[assignment]
 
 VIDEO_EXTENSIONS: Set[str] = {
     ".mp4",
@@ -128,6 +133,495 @@ PHOTO_METADATA_EXTENSIONS: Set[str] = {
     ".cos",
     ".on1",
 }
+
+VIDEO_360_EXTENSIONS: Set[str] = {".insv"}
+VIDEO_360_METADATA_EXTENSIONS: Set[str] = {
+    ".lrv",
+    ".xml",
+    ".xmp",
+    ".insprj",
+    ".gyro",
+    ".thm",
+    ".srt",
+    ".json",
+}
+
+VALID_DATE_PRIORITIES: Set[str] = {"auto", "filename", "metadata", "earliest"}
+VALID_FOLDER_PLACEHOLDERS: Set[str] = {"year", "month", "day", "date", "file_type", "ext"}
+DEFAULT_CONFIG_NAME = "import_media.toml"
+
+
+def _normalize_extensions(exts: Sequence[str]) -> Set[str]:
+    """Normalize extension strings to lowercase with a leading dot (e.g. 'MP4' -> '.mp4')."""
+    result: Set[str] = set()
+    for raw in exts:
+        s = str(raw).strip().lower()
+        if not s:
+            continue
+        if not s.startswith("."):
+            s = "." + s
+        result.add(s)
+    return result
+
+
+def _strip_toml_comment(line: str) -> str:
+    """Strip a # comment from a TOML line while preserving # inside quoted strings."""
+    in_double = False
+    in_single = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "#":
+                return line[:idx]
+    return line
+
+
+def _parse_toml_scalar(raw: str, line_no: int) -> Any:
+    """Parse a TOML scalar value (string, bool, or int)."""
+    val = raw.strip()
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        inner = val[1:-1]
+        out: List[str] = []
+        i = 0
+        while i < len(inner):
+            ch = inner[i]
+            if ch == "\\" and i + 1 < len(inner):
+                nxt = inner[i + 1]
+                escapes = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\"}
+                out.append(escapes.get(nxt, nxt))
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+        return "".join(out)
+    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+        return val[1:-1]
+    if val == "true":
+        return True
+    if val == "false":
+        return False
+    if re.fullmatch(r"[+-]?\d+", val):
+        return int(val)
+    raise ValueError(f"Unsupported TOML value on line {line_no}: {val!r}")
+
+
+def _split_toml_array(body: str, line_no: int) -> List[Any]:
+    """Parse the comma-separated items inside a TOML [...] array."""
+    items: List[Any] = []
+    buf: List[str] = []
+    in_double = False
+    in_single = False
+    escaped = False
+
+    for ch in body:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if in_double:
+            buf.append(ch)
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+                buf.append(ch)
+            elif ch == "'":
+                in_single = True
+                buf.append(ch)
+            elif ch == ",":
+                token = "".join(buf).strip()
+                if token:
+                    items.append(_parse_toml_scalar(token, line_no))
+                buf = []
+            else:
+                buf.append(ch)
+
+    if in_double or in_single:
+        raise ValueError(f"Unterminated string in TOML array near line {line_no}")
+    token = "".join(buf).strip()
+    if token:
+        items.append(_parse_toml_scalar(token, line_no))
+    return items
+
+
+def _parse_toml_simple(text: str) -> Dict[str, Any]:
+    """Minimal zero-dependency TOML parser fallback for Python 3.9/3.10."""
+    root: Dict[str, Any] = {}
+    current: Dict[str, Any] = root
+    lines = text.splitlines()
+    i = 0
+
+    while i < len(lines):
+        line_no = i + 1
+        cleaned = _strip_toml_comment(lines[i]).strip()
+        i += 1
+        if not cleaned:
+            continue
+
+        if cleaned.startswith("[") and cleaned.endswith("]") and not cleaned.startswith("[["):
+            section = cleaned[1:-1].strip()
+            parts = [p.strip().strip('"').strip("'") for p in section.split(".") if p.strip()]
+            if not parts:
+                raise ValueError(f"Empty TOML table header on line {line_no}")
+            target = root
+            for part in parts:
+                nxt = target.setdefault(part, {})
+                if not isinstance(nxt, dict):
+                    raise ValueError(f"TOML key conflict at {section!r} on line {line_no}")
+                target = nxt
+            current = target
+            continue
+
+        if "=" not in cleaned:
+            raise ValueError(f"Expected 'key = value' on line {line_no}: {cleaned!r}")
+        key_raw, val_raw = cleaned.split("=", 1)
+        key = key_raw.strip().strip('"').strip("'")
+        val = val_raw.strip()
+
+        if val.startswith("["):
+            acc = val
+            while not acc.rstrip().endswith("]"):
+                if i >= len(lines):
+                    raise ValueError(f"Unterminated TOML array for {key!r} starting at line {line_no}")
+                acc += " " + _strip_toml_comment(lines[i]).strip()
+                i += 1
+            body = acc.strip()[1:-1]
+            current[key] = _split_toml_array(body, line_no)
+        else:
+            current[key] = _parse_toml_scalar(val, line_no)
+
+    return root
+
+
+def parse_toml(text: str) -> Dict[str, Any]:
+    """Parse TOML using stdlib tomllib (Python 3.11+) or built-in fallback (Python 3.9/3.10)."""
+    if _tomllib is not None:
+        return _tomllib.loads(text)
+    return _parse_toml_simple(text)
+
+
+@dataclass
+class MediaTypeConfig:
+    key: str
+    label: str
+    destination: str
+    folder_format: str
+    extensions: Set[str]
+    sidecar_extensions: Set[str] = field(default_factory=set)
+    raw_extensions: Set[str] = field(default_factory=set)
+    detect_insta360_naming: bool = False
+
+    @property
+    def all_extensions(self) -> Set[str]:
+        return self.extensions | self.raw_extensions
+
+
+@dataclass
+class ImportConfig:
+    date_priority: str
+    recursive: bool
+    video: MediaTypeConfig
+    video_360: MediaTypeConfig
+    photo: MediaTypeConfig
+    extra_types: List[MediaTypeConfig] = field(default_factory=list)
+    config_path: Optional[Path] = None
+
+    @property
+    def all_types(self) -> List[MediaTypeConfig]:
+        return [self.video, self.video_360, self.photo] + self.extra_types
+
+    @property
+    def all_video_extensions(self) -> Set[str]:
+        return self.video.extensions | self.video_360.extensions
+
+    @property
+    def all_video_sidecar_extensions(self) -> Set[str]:
+        return self.video.sidecar_extensions | self.video_360.sidecar_extensions
+
+    @property
+    def category_order(self) -> List[str]:
+        order: List[str] = []
+        for t in self.all_types:
+            if t.label not in order:
+                order.append(t.label)
+        order.append("Metadata")
+        return order
+
+
+def default_config() -> ImportConfig:
+    return ImportConfig(
+        date_priority="auto",
+        recursive=True,
+        video=MediaTypeConfig(
+            key="video",
+            label="Videos",
+            destination="01_source_files/00_video",
+            folder_format="{month}/{day}",
+            extensions=set(VIDEO_EXTENSIONS) - set(VIDEO_360_EXTENSIONS),
+            sidecar_extensions=set(VIDEO_METADATA_EXTENSIONS),
+        ),
+        video_360=MediaTypeConfig(
+            key="video_360",
+            label="360 Videos",
+            destination="01_source_files/03_360_video",
+            folder_format="{month}/{day}",
+            extensions=set(VIDEO_360_EXTENSIONS),
+            sidecar_extensions=set(VIDEO_360_METADATA_EXTENSIONS),
+            detect_insta360_naming=True,
+        ),
+        photo=MediaTypeConfig(
+            key="photo",
+            label="Photos",
+            destination="01_source_files/02_photo",
+            folder_format="{month}/{day}/{file_type}",
+            extensions=set(STANDARD_PHOTO_EXTENSIONS),
+            raw_extensions=set(RAW_PHOTO_EXTENSIONS),
+            sidecar_extensions=set(PHOTO_METADATA_EXTENSIONS),
+        ),
+    )
+
+
+def validate_folder_format(fmt: str, type_key: str) -> None:
+    """Ensure folder_format only uses valid placeholders and safe relative path segments."""
+    if not fmt:
+        return
+    if fmt.startswith("/") or "\\" in fmt:
+        raise ValueError(f"Invalid folder_format for types.{type_key}: must be a relative forward-slash path ({fmt!r})")
+    sample = {
+        "year": "2026",
+        "month": "10",
+        "day": "23",
+        "date": "2026-10-23",
+        "file_type": "JPG",
+        "ext": "jpg",
+    }
+    try:
+        rendered = fmt.format(**sample)
+    except KeyError as exc:
+        valid = ", ".join(f"{{{k}}}" for k in sorted(VALID_FOLDER_PLACEHOLDERS))
+        raise ValueError(
+            f"Unknown placeholder {exc} in folder_format for types.{type_key}. Valid placeholders: {valid}"
+        ) from exc
+    except ValueError as exc:
+        raise ValueError(f"Malformed folder_format for types.{type_key}: {exc}") from exc
+
+    for part in rendered.split("/"):
+        if part == "..":
+            raise ValueError(f"Invalid folder_format for types.{type_key}: '..' is not allowed ({fmt!r})")
+
+
+def format_destination_dir(
+    project_dir: Path,
+    type_cfg: MediaTypeConfig,
+    fpath: Path,
+    shoot_dt: datetime,
+) -> Path:
+    """Build destination directory from type_cfg.destination and type_cfg.folder_format."""
+    base = project_dir / Path(type_cfg.destination)
+    fmt = type_cfg.folder_format.strip("/")
+    if not fmt:
+        return base
+
+    ext_lower = fpath.suffix.lstrip(".").lower() or "file"
+    rendered = fmt.format(
+        year=f"{shoot_dt.year:04d}",
+        month=f"{shoot_dt.month:02d}",
+        day=f"{shoot_dt.day:02d}",
+        date=shoot_dt.strftime("%Y-%m-%d"),
+        file_type=ext_lower.upper(),
+        ext=ext_lower,
+    )
+    parts = [p for p in rendered.split("/") if p and p not in {".", ".."}]
+    return base.joinpath(*parts) if parts else base
+
+
+def _format_toml_string_array(values: Sequence[str], per_line: int = 8) -> str:
+    """Format a sorted sequence of strings as a clean multi-line TOML array."""
+    ordered = sorted(values)
+    if len(ordered) <= per_line:
+        inner = ", ".join(f'"{v}"' for v in ordered)
+        return f"[{inner}]"
+    rows: List[str] = []
+    for idx in range(0, len(ordered), per_line):
+        chunk = ", ".join(f'"{v}"' for v in ordered[idx : idx + per_line])
+        rows.append(f"    {chunk},")
+    return "[\n" + "\n".join(rows) + "\n]"
+
+
+def render_default_toml() -> str:
+    """Generate a fully commented default import_media.toml from built-in defaults."""
+    cfg = default_config()
+    return (
+        "# shootkit · import_media configuration\n"
+        "#\n"
+        "# If no import_media.toml file exists, import_media.py automatically uses\n"
+        "# these built-in defaults. Edit any section below to customize extensions,\n"
+        "# destination folders, or folder structure formatting.\n"
+        "#\n"
+        "# All `destination` paths below are relative to the project folder,\n"
+        "# which defaults to the directory the script is run from (or can be set\n"
+        "# explicitly with `-p` / `--project <path>`).\n"
+        "#\n"
+        "# Available `folder_format` placeholders:\n"
+        "#   {year}       4-digit shoot year (e.g. 2026)\n"
+        "#   {month}      2-digit shoot month (01-12)\n"
+        "#   {day}        2-digit shoot day (01-31)\n"
+        "#   {date}       ISO shoot date YYYY-MM-DD (e.g. 2026-10-23)\n"
+        "#   {file_type}  Uppercase file extension without dot (e.g. JPG, ARW, MP4)\n"
+        "#   {ext}        Lowercase file extension without dot (e.g. jpg, arw, mp4)\n"
+        "\n"
+        "# General import behavior (CLI flags override these settings when passed).\n"
+        "[general]\n"
+        f'date_priority = "{cfg.date_priority}"   # auto | filename | metadata | earliest\n'
+        f"recursive = {'true' if cfg.recursive else 'false'}        # Search subdirectories inside source folders\n"
+        "\n"
+        "# Standard video clips (cameras, drones, phones, screen recordings) and their sidecars.\n"
+        "[types.video]\n"
+        f'label = "{cfg.video.label}"\n'
+        f'destination = "{cfg.video.destination}"\n'
+        f'folder_format = "{cfg.video.folder_format}"\n'
+        f"extensions = {_format_toml_string_array(list(cfg.video.extensions))}\n"
+        f"sidecar_extensions = {_format_toml_string_array(list(cfg.video.sidecar_extensions))}\n"
+        "\n"
+        "# 360° video clips (e.g. Insta360 .insv, dual-lens clips, and LRV/INSPRJ sidecars).\n"
+        "[types.video_360]\n"
+        f'label = "{cfg.video_360.label}"\n'
+        f'destination = "{cfg.video_360.destination}"\n'
+        f'folder_format = "{cfg.video_360.folder_format}"\n'
+        f"extensions = {_format_toml_string_array(list(cfg.video_360.extensions))}\n"
+        "# Also route Insta360 MP4 clips (VID_YYYYMMDD_HHMMSS_00_001.mp4, PRO_VID_*)\n"
+        "# and videos paired with Insta360 LRV/INSPRJ sidecars to this destination.\n"
+        f"detect_insta360_naming = {'true' if cfg.video_360.detect_insta360_naming else 'false'}\n"
+        f"sidecar_extensions = {_format_toml_string_array(list(cfg.video_360.sidecar_extensions))}\n"
+        "\n"
+        "# Still photos (standard formats + camera RAWs) and edit/metadata sidecars.\n"
+        "# RAW photos are processed before JPEGs in the same folder so bare-stem .xmp\n"
+        "# sidecars stay paired with the RAW file.\n"
+        "[types.photo]\n"
+        f'label = "{cfg.photo.label}"\n'
+        f'destination = "{cfg.photo.destination}"\n'
+        f'folder_format = "{cfg.photo.folder_format}"\n'
+        f"extensions = {_format_toml_string_array(list(cfg.photo.extensions))}\n"
+        f"raw_extensions = {_format_toml_string_array(list(cfg.photo.raw_extensions))}\n"
+        f"sidecar_extensions = {_format_toml_string_array(list(cfg.photo.sidecar_extensions))}\n"
+        "\n"
+        "# You can also add custom file types under [types.<name>]. Example:\n"
+        "# [types.audio]\n"
+        '# label = "Audio"\n'
+        '# destination = "01_source_files/01_audio"\n'
+        '# folder_format = "{month}/{day}"\n'
+        '# extensions = [".wav", ".aif", ".mp3", ".flac"]\n'
+        '# sidecar_extensions = [".xml"]\n'
+    )
+
+
+def load_config(explicit_path: Optional[Path], project_dir: Path) -> ImportConfig:
+    """Load import_media.toml from --config, <project>, or script directory, falling back to defaults."""
+    cfg = default_config()
+
+    resolved_cfg: Optional[Path] = None
+    if explicit_path is not None:
+        candidate = explicit_path.expanduser().resolve()
+        if not candidate.is_file():
+            raise FileNotFoundError(f"Config file not found: {explicit_path}")
+        resolved_cfg = candidate
+    else:
+        for candidate in (
+            project_dir / DEFAULT_CONFIG_NAME,
+            Path(__file__).resolve().parent / DEFAULT_CONFIG_NAME,
+        ):
+            if candidate.is_file():
+                resolved_cfg = candidate
+                break
+
+    if resolved_cfg is None:
+        return cfg
+
+    raw_text = resolved_cfg.read_text(encoding="utf-8")
+    data = parse_toml(raw_text)
+    cfg.config_path = resolved_cfg
+
+    general = data.get("general", {})
+    if isinstance(general, dict):
+        if "date_priority" in general:
+            dp = str(general["date_priority"]).strip().lower()
+            if dp not in VALID_DATE_PRIORITIES:
+                raise ValueError(
+                    f"Invalid general.date_priority {dp!r} in {resolved_cfg} "
+                    f"(expected one of: {', '.join(sorted(VALID_DATE_PRIORITIES))})"
+                )
+            cfg.date_priority = dp
+        if "recursive" in general:
+            cfg.recursive = bool(general["recursive"])
+
+    types_tbl = data.get("types", {})
+    if isinstance(types_tbl, dict):
+        builtin_map = {
+            "video": cfg.video,
+            "video_360": cfg.video_360,
+            "photo": cfg.photo,
+        }
+        for key, section in types_tbl.items():
+            if not isinstance(section, dict):
+                continue
+            if key in builtin_map:
+                t = builtin_map[key]
+                if "label" in section:
+                    t.label = str(section["label"])
+                if "destination" in section:
+                    t.destination = str(section["destination"]).strip("/")
+                if "folder_format" in section:
+                    t.folder_format = str(section["folder_format"]).strip()
+                if "extensions" in section:
+                    t.extensions = _normalize_extensions(section["extensions"])
+                if "raw_extensions" in section:
+                    t.raw_extensions = _normalize_extensions(section["raw_extensions"])
+                if "sidecar_extensions" in section:
+                    t.sidecar_extensions = _normalize_extensions(section["sidecar_extensions"])
+                if "detect_insta360_naming" in section:
+                    t.detect_insta360_naming = bool(section["detect_insta360_naming"])
+            else:
+                if "destination" not in section or "extensions" not in section:
+                    raise ValueError(
+                        f"Custom type 'types.{key}' in {resolved_cfg} must define 'destination' and 'extensions'."
+                    )
+                extra = MediaTypeConfig(
+                    key=key,
+                    label=str(section.get("label", key.replace("_", " ").title())),
+                    destination=str(section["destination"]).strip("/"),
+                    folder_format=str(section.get("folder_format", "{month}/{day}")).strip(),
+                    extensions=_normalize_extensions(section["extensions"]),
+                    raw_extensions=_normalize_extensions(section.get("raw_extensions", [])),
+                    sidecar_extensions=_normalize_extensions(section.get("sidecar_extensions", [])),
+                )
+                cfg.extra_types.append(extra)
+
+    for t in cfg.all_types:
+        validate_folder_format(t.folder_format, t.key)
+
+    return cfg
 
 MP4_EXTENSIONS: Set[str] = {".mp4", ".mov", ".m4v", ".3gp", ".insv"}
 MKV_EXTENSIONS: Set[str] = {".mkv", ".webm"}
@@ -234,8 +728,13 @@ def parse_date_string(value: str, convert_utc_to_local: bool = True) -> Optional
         return None
 
 
-def find_video_sidecars(video_path: Path, sibling_photo_stems: Set[str]) -> List[Path]:
+def find_video_sidecars(
+    video_path: Path,
+    sibling_photo_stems: Set[str],
+    allowed_extensions: Optional[Set[str]] = None,
+) -> List[Path]:
     """Find metadata/sidecar files in the same directory associated with video_path."""
+    sidecar_exts = allowed_extensions if allowed_extensions is not None else VIDEO_METADATA_EXTENSIONS
     parent = video_path.parent
     stem = video_path.stem
     stem_lower = stem.lower()
@@ -282,7 +781,7 @@ def find_video_sidecars(video_path: Path, sibling_photo_stems: Set[str]) -> List
             continue
 
         ext_lower = candidate.suffix.lower()
-        if ext_lower not in VIDEO_METADATA_EXTENSIONS:
+        if ext_lower not in sidecar_exts:
             continue
 
         cand_stem_lower = candidate.stem.lower()
@@ -316,8 +815,14 @@ def find_video_sidecars(video_path: Path, sibling_photo_stems: Set[str]) -> List
     return associated
 
 
-def find_photo_sidecars(photo_path: Path) -> List[Path]:
+def find_photo_sidecars(
+    photo_path: Path,
+    allowed_extensions: Optional[Set[str]] = None,
+) -> List[Path]:
     """Find metadata/edit sidecar files (XMP, AAE, etc.) in the same directory as photo_path."""
+    sidecar_exts = allowed_extensions if allowed_extensions is not None else PHOTO_METADATA_EXTENSIONS
+    if not sidecar_exts:
+        return []
     parent = photo_path.parent
     stem_lower = photo_path.stem.lower()
     name_lower = photo_path.name.lower()
@@ -335,7 +840,7 @@ def find_photo_sidecars(photo_path: Path) -> List[Path]:
             continue
 
         ext_lower = candidate.suffix.lower()
-        if ext_lower not in PHOTO_METADATA_EXTENSIONS:
+        if ext_lower not in sidecar_exts:
             continue
 
         cand_stem_lower = candidate.stem.lower()
@@ -347,10 +852,19 @@ def find_photo_sidecars(photo_path: Path) -> List[Path]:
     return associated
 
 
-def is_insta360_video(video_path: Path, sidecars: Sequence[Path]) -> bool:
-    """Return True if video_path is an Insta360 video (e.g. .insv or Insta360 clip naming)."""
-    if video_path.suffix.lower() == ".insv":
+def is_insta360_video(
+    video_path: Path,
+    sidecars: Sequence[Path],
+    video_360_cfg: Optional[MediaTypeConfig] = None,
+) -> bool:
+    """Return True if video_path should route to the 360 video destination."""
+    exts_360 = video_360_cfg.extensions if video_360_cfg is not None else VIDEO_360_EXTENSIONS
+    detect_naming = video_360_cfg.detect_insta360_naming if video_360_cfg is not None else True
+
+    if video_path.suffix.lower() in exts_360:
         return True
+    if not detect_naming:
+        return False
     if INSTA360_CLIP_RE.match(video_path.stem):
         return True
     for sidecar in sidecars:
@@ -1171,34 +1685,49 @@ def discover_media(
     source_dir: Path,
     exclude_dirs: Sequence[Path],
     recursive: bool,
+    config: ImportConfig,
     include_videos: bool,
     include_photos: bool,
-    on_progress: Optional[Callable[[int, int, int, str], None]] = None,
-) -> Tuple[List[Path], List[Path]]:
-    """Find video and photo files under source_dir while skipping hidden files and exclude_dirs."""
+    include_extras: bool,
+    on_progress: Optional[Callable[[int, int, int, int, str], None]] = None,
+) -> Tuple[List[Path], List[Path], Dict[str, List[Path]]]:
+    """Find configured media files under source_dir while skipping hidden files and exclude_dirs."""
     videos: List[Path] = []
     photos: List[Path] = []
+    extras: Dict[str, List[Path]] = {t.key: [] for t in config.extra_types}
+    extra_count = 0
+
+    video_exts = config.all_video_extensions
+    photo_exts = config.photo.all_extensions
+
     source_resolved = source_dir.resolve()
     excluded_resolved = [d.resolve() for d in exclude_dirs]
     dirs_scanned = 0
 
     def classify_file(fpath: Path) -> None:
+        nonlocal extra_count
         ext = fpath.suffix.lower()
-        if include_videos and ext in VIDEO_EXTENSIONS:
+        if include_videos and ext in video_exts:
             videos.append(fpath)
-        elif include_photos and ext in PHOTO_EXTENSIONS:
+        elif include_photos and ext in photo_exts:
             photos.append(fpath)
+        elif include_extras:
+            for extra_cfg in config.extra_types:
+                if ext in extra_cfg.all_extensions:
+                    extras[extra_cfg.key].append(fpath)
+                    extra_count += 1
+                    break
 
     if not recursive:
         dirs_scanned = 1
         if on_progress:
-            on_progress(dirs_scanned, len(videos), len(photos), source_resolved.name)
+            on_progress(dirs_scanned, len(videos), len(photos), extra_count, source_resolved.name)
         for idx, entry in enumerate(sorted(source_resolved.iterdir(), key=lambda p: p.name.lower()), 1):
             if entry.is_file() and not entry.name.startswith("."):
                 classify_file(entry)
             if on_progress and idx % 25 == 0:
-                on_progress(dirs_scanned, len(videos), len(photos), source_resolved.name)
-        return videos, photos
+                on_progress(dirs_scanned, len(videos), len(photos), extra_count, source_resolved.name)
+        return videos, photos, extras
 
     for root, dirs, files in os.walk(source_resolved, followlinks=False):
         root_path = Path(root)
@@ -1210,7 +1739,7 @@ def discover_media(
             display_dir = root_path.name
 
         if on_progress:
-            on_progress(dirs_scanned, len(videos), len(photos), display_dir)
+            on_progress(dirs_scanned, len(videos), len(photos), extra_count, display_dir)
 
         kept_dirs: List[str] = []
         for d in sorted(dirs):
@@ -1227,9 +1756,9 @@ def discover_media(
                 continue
             classify_file(root_path / fname)
             if on_progress and idx % 25 == 0:
-                on_progress(dirs_scanned, len(videos), len(photos), display_dir)
+                on_progress(dirs_scanned, len(videos), len(photos), extra_count, display_dir)
 
-    return videos, photos
+    return videos, photos, extras
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
@@ -1237,12 +1766,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         prog="./import_media.py",
         description=(
             "Copy videos, Insta360 360° videos, photos, and their associated metadata "
-            "into <project>/01_source_files/ organized by shoot date."
+            "into <project> according to import_media.toml."
         ),
     )
     parser.add_argument(
         "sources",
-        nargs="+",
+        nargs="*",
         type=Path,
         help="Folder(s) to search for media files and associated metadata.",
     )
@@ -1252,6 +1781,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=Path,
         default=Path.cwd(),
         help="Project directory (default: current working directory).",
+    )
+    parser.add_argument(
+        "-c",
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to TOML config file (default: <project>/import_media.toml; falls back to defaults if absent).",
+    )
+    parser.add_argument(
+        "--init-config",
+        action="store_true",
+        help="Generate a commented default import_media.toml (at --config or <project>/import_media.toml) and exit.",
     )
     parser.add_argument(
         "-n",
@@ -1289,11 +1830,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--date-priority",
         choices=("auto", "filename", "metadata", "earliest"),
-        default="auto",
+        default=None,
         help=(
-            "How to resolve shoot date when both filename date and metadata/created time exist: "
-            "'auto' (default: prefers embedded camera metadata unless filename is >1 day earlier; "
-            "filename beats filesystem timestamps), 'filename', 'metadata', or 'earliest'."
+            "Override date_priority from config: 'auto', 'filename', 'metadata', or 'earliest'."
         ),
     )
     parser.add_argument(
@@ -1515,6 +2054,7 @@ def print_type_counts(
     title: str,
     total_files: int,
     total_bytes: int,
+    category_order: Sequence[str] = CATEGORY_ORDER,
     copied_by_cat: Optional[Counter] = None,
     skipped_by_cat: Optional[Counter] = None,
 ) -> None:
@@ -1529,13 +2069,13 @@ def print_type_counts(
         "Metadata": theme.yellow,
     }
 
-    for cat in CATEGORY_ORDER:
+    for cat in category_order:
         ext_counts = items_by_category.get(cat)
         if not ext_counts:
             continue
         cat_total = sum(ext_counts.values())
         ext_summary = ", ".join(f"{ext}: {cnt}" for ext, cnt in sorted(ext_counts.items()))
-        color_fn = cat_colors.get(cat, theme.bold)
+        color_fn = cat_colors.get(cat, theme.cyan)
         label = color_fn(f"{cat:<11}")
         count_str = theme.bold(f"{cat_total:>4}")
 
@@ -1779,16 +2319,43 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
 
     project_dir = args.project.expanduser().resolve()
-    source_files_root = project_dir / "01_source_files"
-    video_root = source_files_root / "00_video"
-    photo_root = source_files_root / "02_photo"
-    video_360_root = source_files_root / "03_360_video"
 
-    if not source_files_root.is_dir() or not any(
-        d.is_dir() for d in (video_root, photo_root, video_360_root)
-    ):
+    if args.init_config:
+        target_cfg = (
+            args.config.expanduser().resolve()
+            if args.config is not None
+            else (project_dir / DEFAULT_CONFIG_NAME)
+        )
+        if target_cfg.exists() and not args.force:
+            print(
+                f"Error: Config file already exists: {target_cfg}\n"
+                "Pass --force to overwrite it.",
+                file=sys.stderr,
+            )
+            return 1
+        target_cfg.parent.mkdir(parents=True, exist_ok=True)
+        target_cfg.write_text(render_default_toml(), encoding="utf-8")
+        print(f"Created default config: {target_cfg}")
+        return 0
+
+    if not args.sources:
         print(
-            f"Error: Expected '01_source_files' with media folders inside {project_dir}.\n"
+            "Error: At least one source folder is required (or pass --init-config to generate a config file).",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        config = load_config(args.config, project_dir)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"Error loading config: {exc}", file=sys.stderr)
+        return 1
+
+    dest_roots = [project_dir / Path(t.destination) for t in config.all_types]
+    if not any(d.is_dir() or d.parent.is_dir() and d.parent != project_dir for d in dest_roots):
+        expected = ", ".join(t.destination for t in config.all_types[:3])
+        print(
+            f"Error: Expected project destination folders ({expected}) inside {project_dir}.\n"
             "Run this script from a project folder (based on project_template), "
             "or pass --project /path/to/project.",
             file=sys.stderr,
@@ -1803,6 +2370,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 1
         valid_sources.append(resolved)
 
+    date_priority = args.date_priority or config.date_priority
+    recursive = False if args.no_recursive else config.recursive
+
     is_tty = sys.stdout.isatty()
     use_color = is_tty and not args.plain and ("NO_COLOR" not in os.environ)
     use_spinner = is_tty and not args.plain
@@ -1811,9 +2381,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     include_videos = not args.photos_only
     include_photos = not args.videos_only
+    include_extras = not args.videos_only and not args.photos_only
 
     all_videos: List[Path] = []
     all_photos: List[Path] = []
+    all_extras: Dict[str, List[Path]] = {t.key: [] for t in config.extra_types}
     plan: List[PlannedTransfer] = []
     seen_files: Set[Path] = set()
 
@@ -1853,35 +2425,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 base_dirs = total_dirs
                 base_vids = len(all_videos)
                 base_phs = len(all_photos)
+                base_ext = sum(len(v) for v in all_extras.values())
 
-                def on_crawl(dirs_n: int, vids_n: int, phs_n: int, current_dir: str) -> None:
+                def on_crawl(dirs_n: int, vids_n: int, phs_n: int, ext_n: int, current_dir: str) -> None:
                     nonlocal total_dirs
                     total_dirs = base_dirs + dirs_n
                     v_tot = base_vids + vids_n
                     p_tot = base_phs + phs_n
+                    e_tot = base_ext + ext_n
                     stats = f"{total_dirs} dir{'s' if total_dirs != 1 else ''}"
                     if include_videos:
                         stats += f" · {v_tot} video{'s' if v_tot != 1 else ''}"
                     if include_photos:
                         stats += f" · {p_tot} photo{'s' if p_tot != 1 else ''}"
+                    if include_extras and e_tot > 0:
+                        stats += f" · {e_tot} other"
                     spinner.update(
                         f"{theme.bold('Scanning…')} {stats} {theme.dim('· ' + current_dir)}"
                     )
 
-                vids, phs = discover_media(
+                vids, phs, exts_found = discover_media(
                     src,
-                    exclude_dirs=[video_root, photo_root, video_360_root],
-                    recursive=not args.no_recursive,
+                    exclude_dirs=dest_roots,
+                    recursive=recursive,
+                    config=config,
                     include_videos=include_videos,
                     include_photos=include_photos,
+                    include_extras=include_extras,
                     on_progress=on_crawl if use_spinner else None,
                 )
                 all_videos.extend(vids)
                 all_photos.extend(phs)
+                for key, found_list in exts_found.items():
+                    all_extras[key].extend(found_list)
 
-            if not all_videos and not all_photos:
-                pass
-            else:
+            total_extras = sum(len(v) for v in all_extras.values())
+            if all_videos or all_photos or total_extras:
                 # Group sibling photo stems by directory so Live Photo .aae/.xmp sidecars stay with the photo
                 photo_stems_by_dir: Dict[Path, Set[str]] = {}
                 for ph in all_photos:
@@ -1891,15 +2470,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 all_photos.sort(
                     key=lambda p: (
                         str(p.parent).lower(),
-                        0 if p.suffix.lower() in RAW_PHOTO_EXTENSIONS else 1,
+                        0 if p.suffix.lower() in config.photo.raw_extensions else 1,
                         p.name.lower(),
                     )
                 )
 
-                total_primary = len(all_videos) + len(all_photos)
+                total_primary = len(all_videos) + len(all_photos) + total_extras
                 processed_primary = 0
+                all_video_sidecar_exts = config.all_video_sidecar_extensions
 
-                # 1. Videos (regular + Insta360)
+                # 1. Videos (regular + 360)
                 for video in all_videos:
                     processed_primary += 1
                     spinner.update(
@@ -1911,18 +2491,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     seen_files.add(video)
 
                     sibling_photo_stems = photo_stems_by_dir.get(video.parent, set())
-                    sidecars = [s for s in find_video_sidecars(video, sibling_photo_stems) if s not in seen_files]
-                    shoot_dt, date_source = get_video_shoot_date(video, sidecars, date_priority=args.date_priority)
-                    month_dir = f"{shoot_dt.month:02d}"
-                    day_dir = f"{shoot_dt.day:02d}"
-                    is_360 = is_insta360_video(video, sidecars)
-                    target_root = video_360_root if is_360 else video_root
-                    dest_dir = target_root / month_dir / day_dir
+                    sidecars = [
+                        s
+                        for s in find_video_sidecars(video, sibling_photo_stems, allowed_extensions=all_video_sidecar_exts)
+                        if s not in seen_files
+                    ]
+                    shoot_dt, date_source = get_video_shoot_date(video, sidecars, date_priority=date_priority)
+                    is_360 = is_insta360_video(video, sidecars, video_360_cfg=config.video_360)
+                    type_cfg = config.video_360 if is_360 else config.video
+                    dest_dir = format_destination_dir(project_dir, type_cfg, video, shoot_dt)
                     add_planned_bundle(
                         video,
                         sidecars,
                         dest_dir,
-                        primary_category="360 Videos" if is_360 else "Videos",
+                        primary_category=type_cfg.label,
                         shoot_dt=shoot_dt,
                         date_source=date_source,
                     )
@@ -1938,25 +2520,55 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         continue
                     seen_files.add(photo)
 
-                    sidecars = [s for s in find_photo_sidecars(photo) if s not in seen_files]
-                    shoot_dt, date_source = get_photo_shoot_date(photo, sidecars, date_priority=args.date_priority)
-                    month_dir = f"{shoot_dt.month:02d}"
-                    day_dir = f"{shoot_dt.day:02d}"
-                    file_type_dir = photo.suffix.lstrip(".").upper()
-                    dest_dir = photo_root / month_dir / day_dir / file_type_dir
+                    sidecars = [
+                        s
+                        for s in find_photo_sidecars(photo, allowed_extensions=config.photo.sidecar_extensions)
+                        if s not in seen_files
+                    ]
+                    shoot_dt, date_source = get_photo_shoot_date(photo, sidecars, date_priority=date_priority)
+                    dest_dir = format_destination_dir(project_dir, config.photo, photo, shoot_dt)
                     add_planned_bundle(
                         photo,
                         sidecars,
                         dest_dir,
-                        primary_category="Photos",
+                        primary_category=config.photo.label,
                         shoot_dt=shoot_dt,
                         date_source=date_source,
                     )
+
+                # 3. Custom extra types defined in import_media.toml
+                for extra_cfg in config.extra_types:
+                    for fpath in all_extras.get(extra_cfg.key, []):
+                        processed_primary += 1
+                        spinner.update(
+                            f"{theme.bold('Reading metadata…')} {processed_primary}/{total_primary} "
+                            f"{theme.dim('· ' + fpath.name)}"
+                        )
+                        if fpath in seen_files:
+                            continue
+                        seen_files.add(fpath)
+
+                        sidecars = [
+                            s
+                            for s in find_photo_sidecars(fpath, allowed_extensions=extra_cfg.sidecar_extensions)
+                            if s not in seen_files
+                        ]
+                        embedded = extract_date_from_xml(sidecars) or extract_date_from_external_tools(fpath)
+                        shoot_dt, date_source = choose_shoot_date(fpath, embedded, date_priority=date_priority)
+                        dest_dir = format_destination_dir(project_dir, extra_cfg, fpath, shoot_dt)
+                        add_planned_bundle(
+                            fpath,
+                            sidecars,
+                            dest_dir,
+                            primary_category=extra_cfg.label,
+                            shoot_dt=shoot_dt,
+                            date_source=date_source,
+                        )
     except KeyboardInterrupt:
         print(f"\n{theme.red('Cancelled by user.')}", file=sys.stderr)
         return 130
 
-    if not all_videos and not all_photos:
+    if not plan:
         print("No media files found.")
         return 0
 
@@ -1968,6 +2580,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     total_files = len(plan)
     total_bytes = sum(item.size for item in plan)
     op_verb = "MOVE" if args.move else "COPY"
+    cat_order = config.category_order
 
     # Header & upfront breakdown
     mode_tags: List[str] = []
@@ -1977,8 +2590,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         mode_tags.append(theme.yellow("[FORCE]"))
     tag_suffix = (" " + " ".join(mode_tags)) if mode_tags else ""
     print(f"{theme.bold_cyan('shootkit · import_media')}{tag_suffix}")
-    print(f"{theme.dim('Project:')} {project_dir}\n")
-    print_type_counts(theme, planned_by_cat, "Found", total_files, total_bytes)
+    print(f"{theme.dim('Project:')} {project_dir}")
+    if config.config_path is not None:
+        try:
+            cfg_display = str(config.config_path.relative_to(project_dir))
+        except ValueError:
+            cfg_display = str(config.config_path)
+        print(f"{theme.dim('Config: ')} {cfg_display}")
+    else:
+        print(f"{theme.dim('Config: ')} defaults")
+    print()
+    print_type_counts(theme, planned_by_cat, "Found", total_files, total_bytes, category_order=cat_order)
     print()
 
     copied_count = 0
@@ -2105,7 +2727,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         summary_parts.append(f"in {format_duration(elapsed)}")
 
     print(f"{theme.bold_green('Summary')} {theme.dim('(' + ' · '.join(summary_parts) + ')')}")
-    for cat in CATEGORY_ORDER:
+    for cat in cat_order:
         ext_counts = planned_by_cat.get(cat)
         if not ext_counts:
             continue

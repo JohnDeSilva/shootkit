@@ -18,7 +18,8 @@ project_template/
 │   ├── 02_photo/
 │   └── 03_360_video/
 ├── 02_exports/
-└── import_media.py
+├── import_media.py
+└── import_media.toml
 ```
 
 ## Quick Start
@@ -92,19 +93,51 @@ Summary (copied 19 · skipped 1 · in 00:44)
   Metadata    7 copied               (LRV: 1, XML: 1, XMP: 5)
 ```
 
-### Options
+### Arguments
+
+```bash
+./import_media.py [options] <source_folder> [more_source_folders ...]
+```
+
+| Argument | Default | Description |
+| --- | --- | --- |
+| `sources` | *(required unless `--init-config`)* | One or more source folders to search for media files and associated metadata. |
+| `-p`, `--project PATH` | Current working directory | Project folder that all `destination` paths are resolved relative to. |
+| `-c`, `--config PATH` | `<project>/import_media.toml` | Path to a TOML config file (falls back to built-in defaults if absent). |
+| `--init-config` | `false` | Generate a commented default `import_media.toml` (at `--config` or `<project>/import_media.toml`) and exit. Combine with `-f` / `--force` to overwrite an existing config. |
+| `-n`, `--dry-run` | `false` | Preview what would be copied, resumed, or skipped without creating folders or copying files. |
+| `--no-recursive` | `false` | Only search the top level of each source folder (overrides `recursive` in config). |
+| `--move` | `false` | Move files instead of copying them (resumable across devices; source is deleted only after atomic completion). |
+| `-f`, `--force` | `false` | Force copy all files from scratch, ignoring `.part` files and atomically overwriting existing destinations. |
+| `--videos-only` | `false` | Only import video files (regular + 360) and their sidecars. Mutually exclusive with `--photos-only`. |
+| `--photos-only` | `false` | Only import photo files and their sidecars. Mutually exclusive with `--videos-only`. |
+| `--date-priority MODE` | `auto` *(or config value)* | How to resolve shoot date when both filename date and metadata/created time exist: `auto`, `filename`, `metadata`, or `earliest`. |
+| `--plain` | `false` | Disable the live progress bar/spinner and print plain line-by-line output. |
+| `-v`, `--verbose` | `false` | Show the detected shoot date and metadata source for each media file. |
+| `-h`, `--help` | — | Show CLI help and exit. |
+
+Examples:
 
 ```bash
 ./import_media.py --dry-run -v /Volumes/SD_CARD        # Preview copies and detected date sources
 ./import_media.py --videos-only /Volumes/SD_CARD       # Only import videos (regular + 360)
 ./import_media.py --photos-only /Volumes/SD_CARD       # Only import photos
-./import_media.py --date-priority filename /path/src   # Choices: auto (default), filename, metadata, earliest
-./import_media.py --move /path/src                     # Move instead of copy
-./import_media.py --force /path/src                    # Force copy from scratch, overwriting existing files
-./import_media.py --no-recursive /path/src             # Only search the top-level folder
-./import_media.py --plain /path/src                    # Plain output without live progress UI
+./import_media.py --date-priority filename /path/src   # Prefer filename date over metadata
+./import_media.py --force /path/src                    # Re-copy everything from scratch
+./import_media.py --init-config                        # Generate a commented default import_media.toml
 ./import_media.py -p /path/to/project /path/src        # Target a specific project directory
 ```
+
+### Configuration (`import_media.toml`)
+
+File extensions, destination folders, and folder structure formatting are configured in `project_template/import_media.toml` (loaded automatically from the project directory, or overridden with `-c` / `--config`). If no `.toml` file exists, `import_media.py` automatically uses the built-in defaults. You can generate a commented starter config anytime with `./import_media.py --init-config` (or `--init-config --force` to overwrite an existing file, or `--init-config -c path/to/custom.toml`).
+
+Each `[types.<name>]` section defines:
+- `destination` — target folder relative to the project folder, which defaults to the directory the script is run from or can be set via `-p` / `--project` (e.g., `01_source_files/00_video`)
+- `folder_format` — subfolder template using `{year}`, `{month}`, `{day}`, `{date}`, `{file_type}` (uppercase ext), or `{ext}` (lowercase ext)
+- `extensions`, `raw_extensions`, and `sidecar_extensions` — file extensions associated with that type
+
+You can also add custom `[types.<name>]` sections (for example `[types.audio]` pointing at `01_source_files/01_audio`).
 
 ### Resumable Transfers
 

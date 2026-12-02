@@ -1,0 +1,75 @@
+# shootkit · import_media configuration
+#
+# If no import_media.toml file exists, import_media.py automatically uses
+# these built-in defaults. Edit any section below to customize extensions,
+# destination folders, or folder structure formatting.
+#
+# All `destination` paths below are relative to the project folder,
+# which defaults to the directory the script is run from (or can be set
+# explicitly with `-p` / `--project <path>`).
+#
+# Available `folder_format` placeholders:
+#   {year}       4-digit shoot year (e.g. 2026)
+#   {month}      2-digit shoot month (01-12)
+#   {day}        2-digit shoot day (01-31)
+#   {date}       ISO shoot date YYYY-MM-DD (e.g. 2026-10-23)
+#   {file_type}  Uppercase file extension without dot (e.g. JPG, ARW, MP4)
+#   {ext}        Lowercase file extension without dot (e.g. jpg, arw, mp4)
+
+# General import behavior (CLI flags override these settings when passed).
+[general]
+date_priority = "auto"   # auto | filename | metadata | earliest
+recursive = true        # Search subdirectories inside source folders
+
+# Standard video clips (cameras, drones, phones, screen recordings) and their sidecars.
+[types.video]
+label = "Videos"
+destination = "01_source_files/00_video"
+folder_format = "{month}/{day}"
+extensions = [
+    ".3gp", ".avi", ".braw", ".crm", ".flv", ".m2ts", ".m4v", ".mkv",
+    ".mov", ".mp4", ".mpeg", ".mpg", ".mts", ".mxf", ".r3d", ".webm",
+    ".wmv",
+]
+sidecar_extensions = [
+    ".aae", ".ale", ".ass", ".bim", ".cpi", ".cube", ".edl", ".gyro",
+    ".insprj", ".json", ".lrf", ".lrv", ".md5", ".nfo", ".ppn", ".smi",
+    ".srt", ".ssa", ".thm", ".vtt", ".xml", ".xmp",
+]
+
+# 360° video clips (e.g. Insta360 .insv, dual-lens clips, and LRV/INSPRJ sidecars).
+[types.video_360]
+label = "360 Videos"
+destination = "01_source_files/03_360_video"
+folder_format = "{month}/{day}"
+extensions = [".insv"]
+# Also route Insta360 MP4 clips (VID_YYYYMMDD_HHMMSS_00_001.mp4, PRO_VID_*)
+# and videos paired with Insta360 LRV/INSPRJ sidecars to this destination.
+detect_insta360_naming = true
+sidecar_extensions = [".gyro", ".insprj", ".json", ".lrv", ".srt", ".thm", ".xml", ".xmp"]
+
+# Still photos (standard formats + camera RAWs) and edit/metadata sidecars.
+# RAW photos are processed before JPEGs in the same folder so bare-stem .xmp
+# sidecars stay paired with the RAW file.
+[types.photo]
+label = "Photos"
+destination = "01_source_files/02_photo"
+folder_format = "{month}/{day}/{file_type}"
+extensions = [
+    ".avif", ".bmp", ".gif", ".heic", ".heif", ".jpeg", ".jpg", ".png",
+    ".psd", ".tif", ".tiff", ".webp",
+]
+raw_extensions = [
+    ".3fr", ".arw", ".cr2", ".cr3", ".crw", ".dng", ".erf", ".gpr",
+    ".iiq", ".insp", ".mrw", ".nef", ".nrw", ".orf", ".pef", ".raf",
+    ".raw", ".rw2", ".sr2", ".srf", ".srw", ".x3f",
+]
+sidecar_extensions = [".aae", ".cos", ".dop", ".json", ".on1", ".pp3", ".xml", ".xmp"]
+
+# You can also add custom file types under [types.<name>]. Example:
+# [types.audio]
+# label = "Audio"
+# destination = "01_source_files/01_audio"
+# folder_format = "{month}/{day}"
+# extensions = [".wav", ".aif", ".mp3", ".flac"]
+# sidecar_extensions = [".xml"]
