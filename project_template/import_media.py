@@ -102,8 +102,6 @@ STANDARD_PHOTO_EXTENSIONS: set[str] = {
     ".avif",
 }
 
-PHOTO_EXTENSIONS: set[str] = RAW_PHOTO_EXTENSIONS | STANDARD_PHOTO_EXTENSIONS
-
 VIDEO_METADATA_EXTENSIONS: set[str] = {
     ".xml",
     ".lrv",
@@ -692,10 +690,6 @@ INSTA360_CLIP_RE = re.compile(
     r"^(?P<prefix>PRO_)?VID_(?P<date>\d{8})_(?P<time>\d{6})_(?P<lens>\d{2})_(?P<seq>\d{3,4})(?P<rest>.*)$",
     re.IGNORECASE,
 )
-INSTA360_PHOTO_RE = re.compile(
-    r"^IMG_(?P<date>\d{8})_(?P<time>\d{6})_(?P<lens>\d{2})_(?P<seq>\d{3,4})(?P<rest>.*)$",
-    re.IGNORECASE,
-)
 INSTA360_SIMPLE_VID_RE = re.compile(r"^(?P<prefix>PRO_)?VID_(?P<tail>.+)$", re.IGNORECASE)
 
 # General filename date patterns (checked in order):
@@ -757,118 +751,180 @@ def parse_date_string(value: str, convert_utc_to_local: bool = True) -> datetime
         return None
 
 
+class DirectorySidecarIndex:
+    """Per-directory O(1) cached lookup for sidecar files using a single os.scandir() per folder."""
+
+    def __init__(self) -> None:
+        # Maps directory -> (by_stem_lower, by_double_ext_prefix, sony_xmls)
+        self._cache: dict[
+            Path,
+            tuple[dict[str, list[Path]], dict[str, list[Path]], list[Path]],
+        ] = {}
+
+    def _scan(
+        self,
+        directory: Path,
+    ) -> tuple[dict[str, list[Path]], dict[str, list[Path]], list[Path]]:
+        cached = self._cache.get(directory)
+        if cached is not None:
+            return cached
+
+        by_stem: dict[str, list[Path]] = {}
+        by_double_prefix: dict[str, list[Path]] = {}
+        xml_files: list[Path] = []
+
+        try:
+            with os.scandir(directory) as it:
+                entries = sorted(
+                    (e for e in it if not e.name.startswith(".") and e.is_file()),
+                    key=lambda e: e.name.lower(),
+                )
+        except OSError:
+            result: tuple[dict[str, list[Path]], dict[str, list[Path]], list[Path]] = ({}, {}, [])
+            self._cache[directory] = result
+            return result
+
+        for entry in entries:
+            fpath = Path(entry.path)
+            ext_lower = fpath.suffix.lower()
+            if not ext_lower:
+                continue
+            stem_lower = fpath.stem.lower()
+            by_stem.setdefault(stem_lower, []).append(fpath)
+            # Double-extension sidecars like 'clip.mp4.xmp' have stem 'clip.mp4'
+            if "." in stem_lower:
+                by_double_prefix.setdefault(stem_lower, []).append(fpath)
+            if ext_lower == ".xml":
+                xml_files.append(fpath)
+
+        result = (by_stem, by_double_prefix, xml_files)
+        self._cache[directory] = result
+        return result
+
+    def find_video_sidecars(
+        self,
+        video_path: Path,
+        sibling_photo_stems: set[str],
+        allowed_extensions: set[str],
+    ) -> list[Path]:
+        """Find metadata/sidecar files associated with video_path in O(1) amortized time."""
+        if not allowed_extensions:
+            return []
+        by_stem, by_double_prefix, xml_files = self._scan(video_path.parent)
+        stem = video_path.stem
+        stem_lower = stem.lower()
+        name_lower = video_path.name.lower()
+
+        matches: list[Path] = []
+        seen: set[Path] = {video_path}
+
+        def add_if_valid(cand: Path) -> None:
+            if cand not in seen and cand.suffix.lower() in allowed_extensions:
+                seen.add(cand)
+                matches.append(cand)
+
+        # 1. Exact stem match (let sibling photo claim Live Photo .aae/.xmp edit sidecars)
+        for cand in by_stem.get(stem_lower, ()):
+            ext_lower = cand.suffix.lower()
+            if ext_lower in {".aae", ".xmp"} and stem_lower in sibling_photo_stems:
+                continue
+            add_if_valid(cand)
+
+        # 2. Double extension (e.g. video1.mp4.xmp, video1.mp4.xml)
+        for cand in by_double_prefix.get(name_lower, ()):
+            add_if_valid(cand)
+
+        # 3. Sony XAVC/Alpha sidecar (e.g. C0001.MP4 -> C0001M01.XML)
+        if ".xml" in allowed_extensions and xml_files:
+            sony_xml_re = re.compile(r"^" + re.escape(stem) + r"M\d+$", re.IGNORECASE)
+            for cand in xml_files:
+                if sony_xml_re.match(cand.stem):
+                    add_if_valid(cand)
+
+        # 4. GoPro sidecar (e.g. GX010123.MP4 -> GL010123.LRV / GL010123.THM)
+        gopro_match = GOPRO_STEM_RE.match(stem)
+        if gopro_match:
+            gopro_lrv_stem = f"gl{gopro_match.group(1)}".lower()
+            for cand in by_stem.get(gopro_lrv_stem, ()):
+                if cand.suffix.lower() in {".lrv", ".thm"}:
+                    add_if_valid(cand)
+
+        # 5. Insta360 LRV sidecar (e.g. VID_..._00_001.insv -> LRV_..._01_001.lrv)
+        if ".lrv" in allowed_extensions:
+            insta_lrv_stems: set[str] = set()
+            insta_clip_match = INSTA360_CLIP_RE.match(stem)
+            if insta_clip_match:
+                prefix = (insta_clip_match.group("prefix") or "").lower()
+                date_part = insta_clip_match.group("date")
+                time_part = insta_clip_match.group("time")
+                lens_part = insta_clip_match.group("lens")
+                seq_part = insta_clip_match.group("seq")
+                rest_part = insta_clip_match.group("rest").lower()
+                candidate_lenses = {lens_part}
+                if lens_part == "00":
+                    candidate_lenses.add("01")
+                elif lens_part == "10":
+                    candidate_lenses.add("11")
+                for l_code in candidate_lenses:
+                    insta_lrv_stems.add(f"{prefix}lrv_{date_part}_{time_part}_{l_code}_{seq_part}{rest_part}")
+            else:
+                insta_simple_match = INSTA360_SIMPLE_VID_RE.match(stem)
+                if insta_simple_match:
+                    prefix = (insta_simple_match.group("prefix") or "").lower()
+                    insta_lrv_stems.add(f"{prefix}lrv_{insta_simple_match.group('tail').lower()}")
+
+            for lrv_stem in insta_lrv_stems:
+                for cand in by_stem.get(lrv_stem, ()):
+                    if cand.suffix.lower() == ".lrv":
+                        add_if_valid(cand)
+
+        matches.sort(key=lambda p: p.name.lower())
+        return matches
+
+    def find_photo_sidecars(
+        self,
+        photo_path: Path,
+        allowed_extensions: set[str],
+    ) -> list[Path]:
+        """Find metadata/edit sidecar files (XMP, AAE, etc.) in O(1) amortized time."""
+        if not allowed_extensions:
+            return []
+        by_stem, by_double_prefix, _ = self._scan(photo_path.parent)
+        stem_lower = photo_path.stem.lower()
+        name_lower = photo_path.name.lower()
+
+        matches: list[Path] = []
+        seen: set[Path] = {photo_path}
+        for cand in (*by_stem.get(stem_lower, ()), *by_double_prefix.get(name_lower, ())):
+            if cand not in seen and cand.suffix.lower() in allowed_extensions:
+                seen.add(cand)
+                matches.append(cand)
+
+        matches.sort(key=lambda p: p.name.lower())
+        return matches
+
+
 def find_video_sidecars(
     video_path: Path,
     sibling_photo_stems: set[str],
     allowed_extensions: set[str] | None = None,
+    sidecar_index: DirectorySidecarIndex | None = None,
 ) -> list[Path]:
     """Find metadata/sidecar files in the same directory associated with video_path."""
-    sidecar_exts = allowed_extensions if allowed_extensions is not None else VIDEO_METADATA_EXTENSIONS
-    parent = video_path.parent
-    stem = video_path.stem
-    stem_lower = stem.lower()
-    name_lower = video_path.name.lower()
-
-    sony_xml_re = re.compile(r"^" + re.escape(stem) + r"M\d+$", re.IGNORECASE)
-
-    gopro_match = GOPRO_STEM_RE.match(stem)
-    gopro_lrv_stem = f"gl{gopro_match.group(1)}".lower() if gopro_match else None
-
-    insta_lrv_stems: set[str] = set()
-    insta_clip_match = INSTA360_CLIP_RE.match(stem)
-    if insta_clip_match:
-        prefix = (insta_clip_match.group("prefix") or "").lower()
-        date_part = insta_clip_match.group("date")
-        time_part = insta_clip_match.group("time")
-        lens_part = insta_clip_match.group("lens")
-        seq_part = insta_clip_match.group("seq")
-        rest_part = insta_clip_match.group("rest").lower()
-        # Insta360 cameras pair _00_ with _00_/_01_ LRV and _10_ with _10_/_11_ LRV
-        candidate_lenses = {lens_part}
-        if lens_part == "00":
-            candidate_lenses.add("01")
-        elif lens_part == "10":
-            candidate_lenses.add("11")
-        for l_code in candidate_lenses:
-            insta_lrv_stems.add(f"{prefix}lrv_{date_part}_{time_part}_{l_code}_{seq_part}{rest_part}")
-    else:
-        insta_simple_match = INSTA360_SIMPLE_VID_RE.match(stem)
-        if insta_simple_match:
-            prefix = (insta_simple_match.group("prefix") or "").lower()
-            insta_lrv_stems.add(f"{prefix}lrv_{insta_simple_match.group('tail').lower()}")
-
-    associated: list[Path] = []
-    try:
-        entries = sorted(parent.iterdir(), key=lambda p: p.name.lower())
-    except OSError:
-        return associated
-
-    for candidate in entries:
-        if candidate == video_path or not candidate.is_file():
-            continue
-        if candidate.name.startswith("."):
-            continue
-
-        ext_lower = candidate.suffix.lower()
-        if ext_lower not in sidecar_exts:
-            continue
-
-        cand_stem_lower = candidate.stem.lower()
-        cand_name_lower = candidate.name.lower()
-
-        # 1. Exact stem match (let sibling photo claim Live Photo .aae/.xmp edit sidecars)
-        if cand_stem_lower == stem_lower:
-            is_match = not (ext_lower in {".aae", ".xmp"} and stem_lower in sibling_photo_stems)
-        else:
-            # 2. Double ext, 3. Sony M01.XML, 4. GoPro GL*.LRV/.THM, 5. Insta360 LRV_*.lrv
-            is_match = (
-                cand_name_lower.startswith(name_lower + ".")
-                or (ext_lower == ".xml" and bool(sony_xml_re.match(candidate.stem)))
-                or (bool(gopro_lrv_stem) and ext_lower in {".lrv", ".thm"} and cand_stem_lower == gopro_lrv_stem)
-                or (bool(insta_lrv_stems) and ext_lower == ".lrv" and cand_stem_lower in insta_lrv_stems)
-            )
-
-        if is_match:
-            associated.append(candidate)
-
-    return associated
+    exts = allowed_extensions if allowed_extensions is not None else VIDEO_METADATA_EXTENSIONS
+    idx = sidecar_index if sidecar_index is not None else DirectorySidecarIndex()
+    return idx.find_video_sidecars(video_path, sibling_photo_stems, exts)
 
 
 def find_photo_sidecars(
     photo_path: Path,
     allowed_extensions: set[str] | None = None,
+    sidecar_index: DirectorySidecarIndex | None = None,
 ) -> list[Path]:
     """Find metadata/edit sidecar files (XMP, AAE, etc.) in the same directory as photo_path."""
-    sidecar_exts = allowed_extensions if allowed_extensions is not None else PHOTO_METADATA_EXTENSIONS
-    if not sidecar_exts:
-        return []
-    parent = photo_path.parent
-    stem_lower = photo_path.stem.lower()
-    name_lower = photo_path.name.lower()
-
-    associated: list[Path] = []
-    try:
-        entries = sorted(parent.iterdir(), key=lambda p: p.name.lower())
-    except OSError:
-        return associated
-
-    for candidate in entries:
-        if candidate == photo_path or not candidate.is_file():
-            continue
-        if candidate.name.startswith("."):
-            continue
-
-        ext_lower = candidate.suffix.lower()
-        if ext_lower not in sidecar_exts:
-            continue
-
-        cand_stem_lower = candidate.stem.lower()
-        cand_name_lower = candidate.name.lower()
-
-        if cand_stem_lower == stem_lower or cand_name_lower.startswith(name_lower + "."):
-            associated.append(candidate)
-
-    return associated
+    exts = allowed_extensions if allowed_extensions is not None else PHOTO_METADATA_EXTENSIONS
+    idx = sidecar_index if sidecar_index is not None else DirectorySidecarIndex()
+    return idx.find_photo_sidecars(photo_path, exts)
 
 
 def is_insta360_video(
@@ -917,33 +973,23 @@ def extract_date_from_xml(sidecars: Sequence[Path]) -> tuple[datetime, str] | No
         except (ET.ParseError, OSError):
             continue
 
+        source_label = f"sidecar:{path.name}"
         for elem in root.iter():
-            tag = elem.tag.split("}", 1)[-1].lower()
-            if tag in priority_tags:
-                raw = elem.attrib.get("value") or elem.text or ""
+            tag_candidates: list[tuple[str, str]] = [
+                (elem.tag.split("}", 1)[-1].lower(), elem.attrib.get("value") or elem.text or ""),
+                *((k.split("}", 1)[-1].lower(), v) for k, v in elem.attrib.items()),
+            ]
+            for local_name, raw in tag_candidates:
+                rank = priority_tags.get(local_name)
+                if rank is None:
+                    continue
                 dt = parse_date_string(raw)
-                if dt:
-                    rank = priority_tags[tag]
-                    if best is None or rank < best[0]:
-                        best = (rank, dt, f"sidecar:{path.name}")
-                        if rank == 0:
-                            return dt, f"sidecar:{path.name}"
+                if dt and (best is None or rank < best[0]):
+                    best = (rank, dt, source_label)
+                    if rank == 0:
+                        return dt, source_label
 
-            # XMP often stores exif:DateTimeOriginal / xmp:CreateDate as attributes on rdf:Description
-            for attr_k, attr_v in elem.attrib.items():
-                attr_local = attr_k.split("}", 1)[-1].lower()
-                if attr_local in priority_tags:
-                    dt = parse_date_string(attr_v)
-                    if dt:
-                        rank = priority_tags[attr_local]
-                        if best is None or rank < best[0]:
-                            best = (rank, dt, f"sidecar:{path.name}")
-                            if rank == 0:
-                                return dt, f"sidecar:{path.name}"
-
-    if best:
-        return best[1], best[2]
-    return None
+    return (best[1], best[2]) if best else None
 
 
 def _parse_tiff_exif(f: BinaryIO, tiff_start: int, file_size: int) -> datetime | None:
@@ -1270,81 +1316,61 @@ def _read_ebml_vint(f: BinaryIO, keep_marker: bool) -> tuple[int, int, bool] | N
     return val, length, is_unknown
 
 
+def _iter_ebml_elements(
+    f: BinaryIO,
+    start: int,
+    end: int,
+    max_steps: int = 500,
+) -> Iterator[tuple[int, int, int, bool]]:
+    """Yield (element_id, payload_start, elem_end, is_unknown_size) for EBML child elements."""
+    pos = start
+    steps = 0
+    while pos < end and steps < max_steps:
+        steps += 1
+        f.seek(pos)
+        eid_res = _read_ebml_vint(f, keep_marker=True)
+        if not eid_res:
+            break
+        eid, eid_len, _ = eid_res
+        size_res = _read_ebml_vint(f, keep_marker=False)
+        if not size_res:
+            break
+        esize, size_len, is_unknown = size_res
+        payload_start = pos + eid_len + size_len
+        elem_end = end if is_unknown else min(payload_start + esize, end)
+        yield eid, payload_start, elem_end, is_unknown
+        if is_unknown or elem_end <= pos:
+            break
+        pos = elem_end
+
+
 def extract_date_from_mkv(video_path: Path) -> tuple[datetime, str] | None:
     """Extract DateUTC from MKV/WebM Matroska Segment -> Info without external tools."""
     try:
         file_size = video_path.stat().st_size
         with video_path.open("rb") as f:
-            pos = 0
-            seg_start = None
-            seg_end = file_size
-
-            while pos < file_size:
-                f.seek(pos)
-                eid_res = _read_ebml_vint(f, keep_marker=True)
-                if not eid_res:
+            seg_range: tuple[int, int] | None = None
+            for eid, payload_start, elem_end, _ in _iter_ebml_elements(f, 0, file_size):
+                if eid == 0x18538067:  # Segment
+                    seg_range = (payload_start, elem_end)
                     break
-                eid, eid_len, _ = eid_res
-                size_res = _read_ebml_vint(f, keep_marker=False)
-                if not size_res:
-                    break
-                esize, size_len, is_unknown = size_res
-                payload_start = pos + eid_len + size_len
-                if eid == 0x18538067:
-                    seg_start = payload_start
-                    seg_end = file_size if is_unknown else min(payload_start + esize, file_size)
-                    break
-                if is_unknown:
-                    break
-                pos = payload_start + esize
-
-            if seg_start is None:
+            if seg_range is None:
                 return None
 
-            pos = seg_start
-            steps = 0
-            while pos < seg_end and steps < 500:
-                steps += 1
-                f.seek(pos)
-                eid_res = _read_ebml_vint(f, keep_marker=True)
-                if not eid_res:
-                    break
-                eid, eid_len, _ = eid_res
-                size_res = _read_ebml_vint(f, keep_marker=False)
-                if not size_res:
-                    break
-                esize, size_len, is_unknown = size_res
-                payload_start = pos + eid_len + size_len
-                elem_end = seg_end if is_unknown else min(payload_start + esize, seg_end)
-
-                if eid == 0x1549A966:  # Info
-                    ipos = payload_start
-                    while ipos < elem_end:
-                        f.seek(ipos)
-                        ieid_res = _read_ebml_vint(f, keep_marker=True)
-                        if not ieid_res:
-                            break
-                        ieid, ieid_len, _ = ieid_res
-                        isize_res = _read_ebml_vint(f, keep_marker=False)
-                        if not isize_res:
-                            break
-                        iesize, isize_len, iunknown = isize_res
-                        ipayload = ipos + ieid_len + isize_len
-                        if ieid == 0x4461 and not iunknown and 1 <= iesize <= 8:  # DateUTC
-                            raw = f.read(iesize)
-                            if len(raw) == iesize:
-                                ns = int.from_bytes(raw, byteorder="big", signed=True)
-                                dt = (MATROSKA_EPOCH + timedelta(microseconds=ns / 1000.0)).astimezone()
-                                if 1990 <= dt.year <= 2100:
-                                    return dt, "mkv:DateUTC"
-                        if iunknown:
-                            break
-                        ipos = ipayload + iesize
-                    break
-
-                if is_unknown or elem_end <= pos:
-                    break
-                pos = elem_end
+            for eid, payload_start, elem_end, _ in _iter_ebml_elements(f, seg_range[0], seg_range[1]):
+                if eid != 0x1549A966:  # Info
+                    continue
+                for ieid, ipayload, iend, iunknown in _iter_ebml_elements(f, payload_start, elem_end):
+                    iesize = iend - ipayload
+                    if ieid == 0x4461 and not iunknown and 1 <= iesize <= 8:  # DateUTC
+                        f.seek(ipayload)
+                        raw = f.read(iesize)
+                        if len(raw) == iesize:
+                            ns = int.from_bytes(raw, byteorder="big", signed=True)
+                            dt = (MATROSKA_EPOCH + timedelta(microseconds=ns / 1000.0)).astimezone()
+                            if 1990 <= dt.year <= 2100:
+                                return dt, "mkv:DateUTC"
+                break
     except (OSError, OverflowError, ValueError):
         return None
     return None
@@ -1477,33 +1503,28 @@ def choose_shoot_date(
     media_path: Path,
     embedded: tuple[datetime, str] | None,
     date_priority: str = "auto",
+    filename_date: tuple[datetime, str] | None = None,
 ) -> tuple[datetime, str]:
     """Combine embedded metadata, filename date, mdls, and filesystem created/modified time."""
-    filename_date = extract_date_from_filename(media_path)
+    if filename_date is None:
+        filename_date = extract_date_from_filename(media_path)
 
     if date_priority == "filename":
-        if filename_date:
-            return filename_date
-        if embedded:
-            return embedded
-        return extract_date_from_mdls(media_path) or extract_date_from_filesystem(media_path)
+        return filename_date or embedded or extract_date_from_mdls(media_path) or extract_date_from_filesystem(
+            media_path
+        )
 
     if date_priority == "metadata":
-        if embedded:
-            return embedded
-        if filename_date:
-            return filename_date
-        return extract_date_from_mdls(media_path) or extract_date_from_filesystem(media_path)
+        return embedded or filename_date or extract_date_from_mdls(media_path) or extract_date_from_filesystem(
+            media_path
+        )
 
     if date_priority == "earliest":
-        candidates: list[tuple[datetime, str]] = []
-        if embedded:
-            candidates.append(embedded)
-        if filename_date:
-            candidates.append(filename_date)
-        mdls_date = extract_date_from_mdls(media_path)
-        if mdls_date:
-            candidates.append(mdls_date)
+        candidates: list[tuple[datetime, str]] = [
+            c
+            for c in (embedded, filename_date, extract_date_from_mdls(media_path))
+            if c is not None
+        ]
         candidates.append(extract_date_from_filesystem(media_path))
         return min(candidates, key=lambda item: item[0].date())
 
@@ -1516,14 +1537,8 @@ def choose_shoot_date(
     # - Otherwise fall back to mdls, then filesystem birthtime/mtime.
     if embedded and filename_date:
         day_diff = (embedded[0].date() - filename_date[0].date()).days
-        if day_diff > 1:
-            return filename_date
-        return embedded
-    if embedded:
-        return embedded
-    if filename_date:
-        return filename_date
-    return extract_date_from_mdls(media_path) or extract_date_from_filesystem(media_path)
+        return filename_date if day_diff > 1 else embedded
+    return embedded or filename_date or extract_date_from_mdls(media_path) or extract_date_from_filesystem(media_path)
 
 
 def get_video_shoot_date(
@@ -1532,19 +1547,21 @@ def get_video_shoot_date(
     date_priority: str = "auto",
 ) -> tuple[datetime, str]:
     """Determine when a video was shot using metadata, filename date, and created time."""
-    embedded: tuple[datetime, str] | None = extract_date_from_xml(sidecars)
+    filename_date = extract_date_from_filename(video_path)
+    if date_priority == "filename" and filename_date is not None:
+        return filename_date
 
+    embedded: tuple[datetime, str] | None = extract_date_from_xml(sidecars)
     if not embedded:
         ext = video_path.suffix.lower()
         if ext in MP4_EXTENSIONS:
             embedded = extract_date_from_mp4(video_path)
         elif ext in MKV_EXTENSIONS:
             embedded = extract_date_from_mkv(video_path)
-
     if not embedded:
         embedded = extract_date_from_external_tools(video_path, is_photo=False)
 
-    return choose_shoot_date(video_path, embedded, date_priority=date_priority)
+    return choose_shoot_date(video_path, embedded, date_priority=date_priority, filename_date=filename_date)
 
 
 def get_photo_shoot_date(
@@ -1553,15 +1570,17 @@ def get_photo_shoot_date(
     date_priority: str = "auto",
 ) -> tuple[datetime, str]:
     """Determine when a photo was shot using EXIF/metadata, filename date, and created time."""
-    embedded: tuple[datetime, str] | None = extract_date_from_photo_exif(photo_path)
+    filename_date = extract_date_from_filename(photo_path)
+    if date_priority == "filename" and filename_date is not None:
+        return filename_date
 
+    embedded: tuple[datetime, str] | None = extract_date_from_photo_exif(photo_path)
     if not embedded:
         embedded = extract_date_from_xml(sidecars)
-
     if not embedded:
         embedded = extract_date_from_external_tools(photo_path, is_photo=True)
 
-    return choose_shoot_date(photo_path, embedded, date_priority=date_priority)
+    return choose_shoot_date(photo_path, embedded, date_priority=date_priority, filename_date=filename_date)
 
 
 VERIFY_CHUNK_SIZE = 1024 * 1024
@@ -1572,7 +1591,13 @@ def get_part_path(dest_path: Path) -> Path:
     return dest_path.with_name(f".{dest_path.name}.part")
 
 
-def verify_prefix_match(src: Path, candidate: Path, length: int) -> bool:
+def verify_prefix_match(
+    src: Path,
+    candidate: Path,
+    length: int,
+    src_size: int | None = None,
+    cand_size: int | None = None,
+) -> bool:
     """Verify that the first `length` bytes of candidate match src.
 
     Compares 100% of bytes for lengths <= 3 MB, and head + middle + tail 1 MB windows
@@ -1584,7 +1609,9 @@ def verify_prefix_match(src: Path, candidate: Path, length: int) -> bool:
     if length == 0:
         return True
     try:
-        if src.stat().st_size < length or candidate.stat().st_size < length:
+        actual_src = src.stat().st_size if src_size is None else src_size
+        actual_cand = candidate.stat().st_size if cand_size is None else cand_size
+        if actual_src < length or actual_cand < length:
             return False
         with src.open("rb") as fsrc, candidate.open("rb") as fcand:
             if length <= 3 * VERIFY_CHUNK_SIZE:
@@ -1611,16 +1638,21 @@ def verify_prefix_match(src: Path, candidate: Path, length: int) -> bool:
         return False
 
 
-def files_are_identical(path_a: Path, path_b: Path) -> bool:
+def files_are_identical(
+    path_a: Path,
+    path_b: Path,
+    size_a: int | None = None,
+    size_b: int | None = None,
+) -> bool:
     """Check whether two files have identical size and matching content fingerprint."""
     try:
-        size_a = path_a.stat().st_size
-        size_b = path_b.stat().st_size
+        actual_a = path_a.stat().st_size if size_a is None else size_a
+        actual_b = path_b.stat().st_size if size_b is None else size_b
     except OSError:
         return False
-    if size_a != size_b:
+    if actual_a != actual_b:
         return False
-    return verify_prefix_match(path_a, path_b, size_a)
+    return verify_prefix_match(path_a, path_b, actual_a, src_size=actual_a, cand_size=actual_b)
 
 
 @dataclass
@@ -1633,16 +1665,22 @@ class TransferResolution:
     overwrites: bool = False
 
 
+def _safe_file_size(path: Path) -> int | None:
+    """Return file size in bytes, or None if path does not exist or cannot be stat'd."""
+    try:
+        return path.stat().st_size
+    except OSError:
+        return None
+
+
 def resolve_destination_path(
     src: Path,
     dest_dir: Path,
     force: bool = False,
+    src_size: int | None = None,
 ) -> TransferResolution:
     """Determine destination path and transfer action (copy, skip, resume, rename, or force)."""
-    try:
-        src_size = src.stat().st_size
-    except OSError:
-        src_size = 0
+    actual_src_size = src_size if src_size is not None else (_safe_file_size(src) or 0)
 
     if force:
         candidate = dest_dir / src.name
@@ -1660,16 +1698,19 @@ def resolve_destination_path(
         part_path = get_part_path(candidate)
         is_renamed = counter > 0
 
-        if candidate.exists():
-            if files_are_identical(src, candidate):
+        cand_size = _safe_file_size(candidate)
+        if cand_size is not None:
+            if files_are_identical(src, candidate, size_a=actual_src_size, size_b=cand_size):
                 return TransferResolution(dest_path=candidate, action="skip", renamed=is_renamed)
 
             # Check if candidate is a truncated/partial copy of src (e.g. from an interrupted non-.part copy)
-            try:
-                cand_size = candidate.stat().st_size
-            except OSError:
-                cand_size = 0
-            if 0 < cand_size < src_size and verify_prefix_match(src, candidate, cand_size):
+            if 0 < cand_size < actual_src_size and verify_prefix_match(
+                src,
+                candidate,
+                cand_size,
+                src_size=actual_src_size,
+                cand_size=cand_size,
+            ):
                 return TransferResolution(
                     dest_path=candidate,
                     action="resume",
@@ -1682,19 +1723,19 @@ def resolve_destination_path(
             continue
 
         # Destination does not exist yet; check for a resumable .part staging file
-        if part_path.exists():
-            try:
-                part_size = part_path.stat().st_size
-            except OSError:
-                part_size = 0
-            if 0 < part_size <= src_size and verify_prefix_match(src, part_path, part_size):
-                return TransferResolution(
-                    dest_path=candidate,
-                    action="resume",
-                    resume_offset=part_size,
-                    promote_existing=False,
-                    renamed=is_renamed,
-                )
+        part_size = _safe_file_size(part_path)
+        if (
+            part_size is not None
+            and 0 < part_size <= actual_src_size
+            and verify_prefix_match(src, part_path, part_size, src_size=actual_src_size, cand_size=part_size)
+        ):
+            return TransferResolution(
+                dest_path=candidate,
+                action="resume",
+                resume_offset=part_size,
+                promote_existing=False,
+                renamed=is_renamed,
+            )
 
         return TransferResolution(
             dest_path=candidate,
@@ -2027,35 +2068,27 @@ def copy_file_with_progress(
             os.replace(part_path, dst)
             return
 
-        if resume_offset > 0 and part_path.exists():
-            with src.open("rb") as fsrc, part_path.open("r+b") as fdst:
+        is_resuming = resume_offset > 0 and part_path.exists()
+        open_mode = "r+b" if is_resuming else "wb"
+        with src.open("rb") as fsrc, part_path.open(open_mode) as fdst:
+            if is_resuming:
                 fsrc.seek(resume_offset)
                 fdst.seek(resume_offset)
                 fdst.truncate(resume_offset)
-                while True:
-                    buf = fsrc.read(chunk_size)
-                    if not buf:
-                        break
-                    fdst.write(buf)
-                    on_chunk(len(buf))
-        else:
-            with src.open("rb") as fsrc, part_path.open("wb") as fdst:
-                while True:
-                    buf = fsrc.read(chunk_size)
-                    if not buf:
-                        break
-                    fdst.write(buf)
-                    on_chunk(len(buf))
+            while True:
+                buf = fsrc.read(chunk_size)
+                if not buf:
+                    break
+                fdst.write(buf)
+                on_chunk(len(buf))
 
         shutil.copystat(src, part_path)
         os.replace(part_path, dst)
     except BaseException:
         # Keep non-empty .part files so the next run can resume; remove empty 0-byte .part files
-        try:
+        with contextlib.suppress(OSError):
             if part_path.exists() and part_path.stat().st_size == 0:
                 part_path.unlink()
-        except OSError:
-            pass
         raise
 
 
@@ -2104,6 +2137,16 @@ def _format_ext_breakdown(
     return ", ".join(parts)
 
 
+def get_category_colors(theme: Theme) -> dict[str, Callable[[str], str]]:
+    """Return consistent color styling functions per media category."""
+    return {
+        "Videos": theme.cyan,
+        "360 Videos": theme.magenta,
+        "Photos": theme.green,
+        "Metadata": theme.yellow,
+    }
+
+
 def print_type_counts(
     theme: Theme,
     items_by_category: dict[str, Counter[str]],
@@ -2117,12 +2160,7 @@ def print_type_counts(
     header_stats = f"{total_files} file{'s' if total_files != 1 else ''} · {format_bytes(total_bytes)}"
     print(f"{theme.bold(title)} {theme.dim(f'({header_stats})')}")
 
-    cat_colors = {
-        "Videos": theme.cyan,
-        "360 Videos": theme.magenta,
-        "Photos": theme.green,
-        "Metadata": theme.yellow,
-    }
+    cat_colors = get_category_colors(theme)
 
     for cat in category_order:
         ext_counts = items_by_category.get(cat)
@@ -2138,8 +2176,6 @@ def print_type_counts(
         size_str = f"{format_bytes(cat_bytes):>9}"
         detail = theme.dim(f"({ext_summary})")
         print(f"  {label} {count_str}  {size_str}  {detail}")
-
-
 
 
 class StatusSpinner:
@@ -2209,6 +2245,7 @@ class TransferUI:
         self.planned_bytes_by_cat = planned_bytes_by_cat
         self.active_categories = [c for c in category_order if planned_by_cat.get(c)]
         self.max_scroll_lines = max(1, max_scroll_lines)
+        self._cat_colors = get_category_colors(theme)
 
         self.completed_files = 0
         self.completed_bytes = 0
@@ -2321,12 +2358,6 @@ class TransferUI:
             self.transferred_bytes += delta
 
     def _build_category_lines(self, cols: int) -> list[str]:
-        cat_colors = {
-            "Videos": self.theme.cyan,
-            "360 Videos": self.theme.magenta,
-            "Photos": self.theme.green,
-            "Metadata": self.theme.yellow,
-        }
         rows: list[str] = []
         for cat in self.active_categories:
             ext_counts = self.planned_by_cat[cat]
@@ -2337,7 +2368,7 @@ class TransferUI:
             cat_total_bytes = sum(ext_bytes.values())
             cat_done_bytes = min(cat_total_bytes, self.done_bytes_by_cat.get(cat, 0))
 
-            color_fn = cat_colors.get(cat, self.theme.cyan)
+            color_fn = self._cat_colors.get(cat, self.theme.cyan)
             label = color_fn(f"{cat:<11}")
             count_raw = f"{cat_done}/{cat_total}"
             count_str = (
@@ -2425,28 +2456,460 @@ class TransferUI:
         sys.stdout.flush()
 
 
+@dataclass
+class TransferStats:
+    copied_count: int = 0
+    resumed_count: int = 0
+    skipped_count: int = 0
+    renamed_count: int = 0
+    copied_by_cat: Counter[str] = field(default_factory=Counter)
+    skipped_by_cat: Counter[str] = field(default_factory=Counter)
+    done_ext_by_cat: dict[str, Counter[str]] = field(default_factory=dict)
+
+
+def handle_init_config(args: argparse.Namespace, project_dir: Path) -> int:
+    """Write a commented default import_media.toml and return the CLI exit code."""
+    target_cfg = (
+        args.config.expanduser().resolve()
+        if args.config is not None
+        else (project_dir / DEFAULT_CONFIG_NAME)
+    )
+    if target_cfg.exists() and not args.force:
+        print(
+            f"Error: Config file already exists: {target_cfg}\n"
+            "Pass --force to overwrite it.",
+            file=sys.stderr,
+        )
+        return 1
+    target_cfg.parent.mkdir(parents=True, exist_ok=True)
+    target_cfg.write_text(render_default_toml(), encoding="utf-8")
+    print(f"Created default config: {target_cfg}")
+    return 0
+
+
+def collect_planned_bundles(
+    valid_sources: Sequence[Path],
+    project_dir: Path,
+    dest_roots: Sequence[Path],
+    config: ImportConfig,
+    date_priority: str,
+    recursive: bool,
+    include_videos: bool,
+    include_photos: bool,
+    include_extras: bool,
+    theme: Theme,
+    use_spinner: bool,
+) -> list[list[PlannedTransfer]]:
+    """Crawl source folders, pair sidecars via DirectorySidecarIndex, and build transfer bundles."""
+    all_videos: list[Path] = []
+    all_photos: list[Path] = []
+    all_extras: dict[str, list[Path]] = {t.key: [] for t in config.extra_types}
+    bundles: list[list[PlannedTransfer]] = []
+    seen_files: set[Path] = set()
+    sidecar_index = DirectorySidecarIndex()
+
+    def add_bundle(
+        primary: Path,
+        sidecars: list[Path],
+        dest_dir: Path,
+        primary_category: str,
+        shoot_dt: datetime,
+        date_source: str,
+    ) -> None:
+        bundle_items: list[PlannedTransfer] = []
+        for idx, fpath in enumerate([primary, *sidecars]):
+            seen_files.add(fpath)
+            fsize = _safe_file_size(fpath) or 0
+            bundle_items.append(
+                PlannedTransfer(
+                    src=fpath,
+                    dest_dir=dest_dir,
+                    category=primary_category if idx == 0 else "Metadata",
+                    ext=fpath.suffix.lstrip(".").upper() or "FILE",
+                    size=fsize,
+                    is_primary=(idx == 0),
+                    shoot_dt=shoot_dt,
+                    date_source=date_source,
+                )
+            )
+        if bundle_items:
+            bundles.append(bundle_items)
+
+    with StatusSpinner(theme=theme, enabled=use_spinner) as spinner:
+        total_dirs = 0
+        spinner.update(theme.bold("Scanning folders…"), force=True)
+
+        for src in valid_sources:
+            base_dirs = total_dirs
+            base_vids = len(all_videos)
+            base_phs = len(all_photos)
+            base_ext = sum(len(v) for v in all_extras.values())
+
+            def on_crawl(
+                dirs_n: int,
+                vids_n: int,
+                phs_n: int,
+                ext_n: int,
+                current_dir: str,
+                b_dirs: int = base_dirs,
+                b_vids: int = base_vids,
+                b_phs: int = base_phs,
+                b_ext: int = base_ext,
+            ) -> None:
+                nonlocal total_dirs
+                total_dirs = b_dirs + dirs_n
+                v_tot = b_vids + vids_n
+                p_tot = b_phs + phs_n
+                e_tot = b_ext + ext_n
+                stats = f"{total_dirs} dir{'s' if total_dirs != 1 else ''}"
+                if include_videos:
+                    stats += f" · {v_tot} video{'s' if v_tot != 1 else ''}"
+                if include_photos:
+                    stats += f" · {p_tot} photo{'s' if p_tot != 1 else ''}"
+                if include_extras and e_tot > 0:
+                    stats += f" · {e_tot} other"
+                spinner.update(f"{theme.bold('Scanning…')} {stats} {theme.dim('· ' + current_dir)}")
+
+            vids, phs, exts_found = discover_media(
+                src,
+                exclude_dirs=dest_roots,
+                recursive=recursive,
+                config=config,
+                include_videos=include_videos,
+                include_photos=include_photos,
+                include_extras=include_extras,
+                on_progress=on_crawl if use_spinner else None,
+            )
+            all_videos.extend(vids)
+            all_photos.extend(phs)
+            for key, found_list in exts_found.items():
+                all_extras[key].extend(found_list)
+
+        total_extras = sum(len(v) for v in all_extras.values())
+        if not (all_videos or all_photos or total_extras):
+            return bundles
+
+        # Group sibling photo stems by directory so Live Photo .aae/.xmp sidecars stay with the photo
+        photo_stems_by_dir: dict[Path, set[str]] = {}
+        for ph in all_photos:
+            photo_stems_by_dir.setdefault(ph.parent, set()).add(ph.stem.lower())
+
+        # Process RAW photos before non-RAW in each directory so bare-stem .xmp sidecars pair with RAW first
+        all_photos.sort(
+            key=lambda p: (
+                str(p.parent).lower(),
+                0 if p.suffix.lower() in config.photo.raw_extensions else 1,
+                p.name.lower(),
+            )
+        )
+
+        total_primary = len(all_videos) + len(all_photos) + total_extras
+        processed_primary = 0
+        all_video_sidecar_exts = config.all_video_sidecar_extensions
+
+        # 1. Videos (regular + 360)
+        for video in all_videos:
+            processed_primary += 1
+            spinner.update(
+                f"{theme.bold('Reading metadata…')} {processed_primary}/{total_primary} "
+                f"{theme.dim('· ' + video.name)}"
+            )
+            if video in seen_files:
+                continue
+            seen_files.add(video)
+
+            sibling_photo_stems = photo_stems_by_dir.get(video.parent, set())
+            sidecars = [
+                s
+                for s in sidecar_index.find_video_sidecars(video, sibling_photo_stems, all_video_sidecar_exts)
+                if s not in seen_files
+            ]
+            shoot_dt, date_source = get_video_shoot_date(video, sidecars, date_priority=date_priority)
+            is_360 = is_insta360_video(video, sidecars, video_360_cfg=config.video_360)
+            type_cfg = config.video_360 if is_360 else config.video
+            dest_dir = format_destination_dir(project_dir, type_cfg, video, shoot_dt)
+            add_bundle(video, sidecars, dest_dir, type_cfg.label, shoot_dt, date_source)
+
+        # 2. Photos
+        for photo in all_photos:
+            processed_primary += 1
+            spinner.update(
+                f"{theme.bold('Reading metadata…')} {processed_primary}/{total_primary} "
+                f"{theme.dim('· ' + photo.name)}"
+            )
+            if photo in seen_files:
+                continue
+            seen_files.add(photo)
+
+            sidecars = [
+                s
+                for s in sidecar_index.find_photo_sidecars(photo, config.photo.sidecar_extensions)
+                if s not in seen_files
+            ]
+            shoot_dt, date_source = get_photo_shoot_date(photo, sidecars, date_priority=date_priority)
+            dest_dir = format_destination_dir(project_dir, config.photo, photo, shoot_dt)
+            add_bundle(photo, sidecars, dest_dir, config.photo.label, shoot_dt, date_source)
+
+        # 3. Custom extra types defined in import_media.toml
+        for extra_cfg in config.extra_types:
+            for fpath in all_extras.get(extra_cfg.key, []):
+                processed_primary += 1
+                spinner.update(
+                    f"{theme.bold('Reading metadata…')} {processed_primary}/{total_primary} "
+                    f"{theme.dim('· ' + fpath.name)}"
+                )
+                if fpath in seen_files:
+                    continue
+                seen_files.add(fpath)
+
+                sidecars = [
+                    s
+                    for s in sidecar_index.find_photo_sidecars(fpath, extra_cfg.sidecar_extensions)
+                    if s not in seen_files
+                ]
+                filename_date = extract_date_from_filename(fpath)
+                if date_priority == "filename" and filename_date is not None:
+                    shoot_dt, date_source = filename_date
+                else:
+                    embedded = extract_date_from_xml(sidecars) or extract_date_from_external_tools(fpath)
+                    shoot_dt, date_source = choose_shoot_date(
+                        fpath,
+                        embedded,
+                        date_priority=date_priority,
+                        filename_date=filename_date,
+                    )
+                dest_dir = format_destination_dir(project_dir, extra_cfg, fpath, shoot_dt)
+                add_bundle(fpath, sidecars, dest_dir, extra_cfg.label, shoot_dt, date_source)
+
+    return bundles
+
+
+def sort_bundles(bundles: list[list[PlannedTransfer]], sort_order: str) -> list[PlannedTransfer]:
+    """Order transfer bundles according to sort_order and flatten into a transfer plan."""
+    if sort_order == "smallest":
+        bundles.sort(key=lambda b: (sum(item.size for item in b), b[0].src.name.lower()))
+    elif sort_order == "largest":
+        bundles.sort(key=lambda b: (-sum(item.size for item in b), b[0].src.name.lower()))
+    elif sort_order == "date":
+        bundles.sort(key=lambda b: (b[0].shoot_dt.replace(tzinfo=None), b[0].src.name.lower()))
+    return [item for bundle in bundles for item in bundle]
+
+
+def print_header(
+    theme: Theme,
+    project_dir: Path,
+    config: ImportConfig,
+    verbose: bool,
+    dry_run: bool,
+    force: bool,
+) -> None:
+    """Print the script title, project/config paths, and (when verbose) destination paths."""
+    mode_tags: list[str] = []
+    if dry_run:
+        mode_tags.append(theme.yellow("[DRY RUN]"))
+    if force:
+        mode_tags.append(theme.yellow("[FORCE]"))
+    tag_suffix = (" " + " ".join(mode_tags)) if mode_tags else ""
+    print(f"{theme.bold_cyan('shootkit · import_media')}{tag_suffix}")
+
+    header_rows: list[tuple[str, str]] = [("Project:", str(project_dir))]
+    if config.config_path is not None:
+        try:
+            cfg_display = str(config.config_path.relative_to(project_dir))
+        except ValueError:
+            cfg_display = str(config.config_path)
+        header_rows.append(("Config:", cfg_display))
+    else:
+        header_rows.append(("Config:", "defaults"))
+
+    if verbose:
+        for type_cfg in config.all_types:
+            dest_base = project_dir / Path(type_cfg.destination)
+            fmt = type_cfg.folder_format.strip("/")
+            dest_display = f"{dest_base}/{fmt}" if fmt else str(dest_base)
+            header_rows.append((f"{type_cfg.label}:", dest_display))
+
+    label_width = max(len(lbl) for lbl, _ in header_rows)
+    for lbl, val in header_rows:
+        print(f"{theme.dim(f'{lbl:<{label_width}}')} {val}")
+    print()
+
+
+def execute_plan(
+    plan: Sequence[PlannedTransfer],
+    project_dir: Path,
+    planned_by_cat: dict[str, Counter[str]],
+    planned_bytes_by_cat: dict[str, Counter[str]],
+    cat_order: Sequence[str],
+    args: argparse.Namespace,
+    verbose: bool,
+    scroll_lines: int,
+    theme: Theme,
+    use_live_ui: bool,
+) -> tuple[TransferStats, float]:
+    """Execute all planned transfers with live progress reporting and return stats + elapsed time."""
+    total_files = len(plan)
+    total_bytes = sum(item.size for item in plan)
+    op_verb = "MOVE" if args.move else "COPY"
+    stats = TransferStats()
+    start_time = time.monotonic()
+
+    with TransferUI(
+        theme=theme,
+        total_files=total_files,
+        total_bytes=total_bytes,
+        live=use_live_ui,
+        op_verb=op_verb,
+        planned_by_cat=planned_by_cat,
+        planned_bytes_by_cat=planned_bytes_by_cat,
+        category_order=cat_order,
+        max_scroll_lines=scroll_lines,
+    ) as ui:
+        for item in plan:
+            res = resolve_destination_path(item.src, item.dest_dir, force=args.force, src_size=item.size)
+            dest_path = res.dest_path
+            action = res.action
+            rel_dest = dest_path.relative_to(project_dir)
+
+            if action == "skip":
+                if not args.dry_run:
+                    stray_part = get_part_path(dest_path)
+                    if stray_part.exists():
+                        with contextlib.suppress(OSError):
+                            stray_part.unlink()
+                stats.skipped_count += 1
+                stats.skipped_by_cat[item.category] += 1
+                stats.done_ext_by_cat.setdefault(item.category, Counter())[item.ext] += 1
+                ui.mark_file_done(item.category, item.ext)
+                ui.advance_bytes(item.size, category=item.category, transferred=False)
+                ui.add_completed("skip", item.src.name, rel_dest, "(already exists)")
+                continue
+
+            extra_parts: list[str] = []
+            if verbose and item.is_primary:
+                extra_parts.append(f"[{item.shoot_dt.strftime('%Y-%m-%d')} via {item.date_source}]")
+            if action == "resume":
+                extra_parts.append(f"(resumed from {format_bytes(res.resume_offset)})")
+            if action == "force" and res.overwrites:
+                extra_parts.append("(overwritten)")
+            if res.renamed:
+                extra_parts.append("(renamed)")
+                stats.renamed_count += 1
+            extra_str = " ".join(extra_parts)
+
+            if args.dry_run:
+                stats.copied_count += 1
+                if action == "resume":
+                    stats.resumed_count += 1
+                stats.copied_by_cat[item.category] += 1
+                stats.done_ext_by_cat.setdefault(item.category, Counter())[item.ext] += 1
+                ui.mark_file_done(item.category, item.ext)
+                ui.advance_bytes(item.size, category=item.category, transferred=True)
+                ui.add_completed(action, item.src.name, rel_dest, extra_str)
+                continue
+
+            item.dest_dir.mkdir(parents=True, exist_ok=True)
+            file_done = res.resume_offset
+            if res.resume_offset > 0:
+                ui.advance_bytes(res.resume_offset, category=item.category, transferred=False)
+
+            active_verb = "RESUME" if action == "resume" else ("FORCE" if action == "force" else op_verb)
+            ui.set_active(item.src.name, rel_dest, file_done, item.size, verb=active_verb)
+            ui.render(force=True)
+
+            def on_chunk(
+                nbytes: int,
+                fname: str = item.src.name,
+                rdest: Path = rel_dest,
+                fsize: int = item.size,
+                verb: str = active_verb,
+                cat: str = item.category,
+            ) -> None:
+                nonlocal file_done
+                file_done += nbytes
+                ui.advance_bytes(nbytes, category=cat, transferred=True)
+                ui.set_active(fname, rdest, file_done, fsize, verb=verb)
+                ui.render()
+
+            if args.move:
+                move_file_with_progress(
+                    item.src,
+                    dest_path,
+                    item.size,
+                    on_chunk,
+                    resume_offset=res.resume_offset,
+                    promote_existing=res.promote_existing,
+                )
+            else:
+                copy_file_with_progress(
+                    item.src,
+                    dest_path,
+                    on_chunk,
+                    resume_offset=res.resume_offset,
+                    promote_existing=res.promote_existing,
+                )
+
+            stats.copied_count += 1
+            if action == "resume":
+                stats.resumed_count += 1
+            stats.copied_by_cat[item.category] += 1
+            stats.done_ext_by_cat.setdefault(item.category, Counter())[item.ext] += 1
+            ui.mark_file_done(item.category, item.ext)
+            ui.add_completed(action, item.src.name, rel_dest, extra_str)
+
+    return stats, time.monotonic() - start_time
+
+
+def print_summary(
+    theme: Theme,
+    stats: TransferStats,
+    planned_by_cat: dict[str, Counter[str]],
+    planned_bytes_by_cat: dict[str, Counter[str]],
+    cat_order: Sequence[str],
+    total_bytes: int,
+    elapsed: float,
+    move: bool,
+    dry_run: bool,
+) -> None:
+    """Print the final summary table broken down by category, completed count, size, and extension."""
+    verb_past = "moved" if move else "copied"
+    prefix = "[DRY RUN] Would have " if dry_run else ""
+
+    print()
+    summary_parts = [f"{prefix}{verb_past} {stats.copied_count}"]
+    if stats.resumed_count:
+        summary_parts.append(f"resumed {stats.resumed_count}")
+    summary_parts.append(f"skipped {stats.skipped_count}")
+    if stats.renamed_count:
+        summary_parts.append(f"renamed {stats.renamed_count}")
+    summary_parts.append(format_bytes(total_bytes))
+    if not dry_run:
+        summary_parts.append(f"in {format_duration(elapsed)}")
+
+    print(f"{theme.bold_green('Summary')} {theme.dim('(' + ' · '.join(summary_parts) + ')')}")
+    for cat in cat_order:
+        ext_counts = planned_by_cat.get(cat)
+        if not ext_counts:
+            continue
+        ext_bytes = planned_bytes_by_cat.get(cat, Counter())
+        done_exts = stats.done_ext_by_cat.get(cat, Counter())
+        cat_total = sum(ext_counts.values())
+        cat_done = sum(done_exts.values())
+        cat_size = format_bytes(sum(ext_bytes.values()))
+        ext_summary = _format_ext_breakdown(ext_counts, ext_bytes, done_ext_counts=done_exts)
+        c_cnt = stats.copied_by_cat.get(cat, 0)
+        s_cnt = stats.skipped_by_cat.get(cat, 0)
+        status_bits = f"{c_cnt} {verb_past}" + (f", {s_cnt} skipped" if s_cnt else "")
+        count_col = f"{cat_done}/{cat_total}"
+        print(f"  {cat:<11} {count_col:>7}  {cat_size:>9}  {status_bits:<22} {theme.dim(f'({ext_summary})')}")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
-
     project_dir = args.project.expanduser().resolve()
 
     if args.init_config:
-        target_cfg = (
-            args.config.expanduser().resolve()
-            if args.config is not None
-            else (project_dir / DEFAULT_CONFIG_NAME)
-        )
-        if target_cfg.exists() and not args.force:
-            print(
-                f"Error: Config file already exists: {target_cfg}\n"
-                "Pass --force to overwrite it.",
-                file=sys.stderr,
-            )
-            return 1
-        target_cfg.parent.mkdir(parents=True, exist_ok=True)
-        target_cfg.write_text(render_default_toml(), encoding="utf-8")
-        print(f"Created default config: {target_cfg}")
-        return 0
+        return handle_init_config(args, project_dir)
 
     if not args.sources:
         print(
@@ -2495,208 +2958,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     use_live_ui = is_tty and not args.plain and not args.dry_run
     theme = Theme(enabled=use_color)
 
-    include_videos = not args.photos_only
-    include_photos = not args.videos_only
-    include_extras = not args.videos_only and not args.photos_only
-
-    all_videos: list[Path] = []
-    all_photos: list[Path] = []
-    all_extras: dict[str, list[Path]] = {t.key: [] for t in config.extra_types}
-    bundles: list[list[PlannedTransfer]] = []
-    seen_files: set[Path] = set()
-
-    def add_planned_bundle(
-        primary: Path,
-        sidecars: list[Path],
-        dest_dir: Path,
-        primary_category: str,
-        shoot_dt: datetime,
-        date_source: str,
-    ) -> None:
-        bundle_items: list[PlannedTransfer] = []
-        for idx, fpath in enumerate([primary, *sidecars]):
-            seen_files.add(fpath)
-            try:
-                fsize = fpath.stat().st_size
-            except OSError:
-                fsize = 0
-            bundle_items.append(
-                PlannedTransfer(
-                    src=fpath,
-                    dest_dir=dest_dir,
-                    category=primary_category if idx == 0 else "Metadata",
-                    ext=fpath.suffix.lstrip(".").upper() or "FILE",
-                    size=fsize,
-                    is_primary=(idx == 0),
-                    shoot_dt=shoot_dt,
-                    date_source=date_source,
-                )
-            )
-        if bundle_items:
-            bundles.append(bundle_items)
-
     try:
-        with StatusSpinner(theme=theme, enabled=use_spinner) as spinner:
-            total_dirs = 0
-            spinner.update(theme.bold("Scanning folders…"), force=True)
-
-            for src in valid_sources:
-                base_dirs = total_dirs
-                base_vids = len(all_videos)
-                base_phs = len(all_photos)
-                base_ext = sum(len(v) for v in all_extras.values())
-
-                def on_crawl(
-                    dirs_n: int,
-                    vids_n: int,
-                    phs_n: int,
-                    ext_n: int,
-                    current_dir: str,
-                    b_dirs: int = base_dirs,
-                    b_vids: int = base_vids,
-                    b_phs: int = base_phs,
-                    b_ext: int = base_ext,
-                ) -> None:
-                    nonlocal total_dirs
-                    total_dirs = b_dirs + dirs_n
-                    v_tot = b_vids + vids_n
-                    p_tot = b_phs + phs_n
-                    e_tot = b_ext + ext_n
-                    stats = f"{total_dirs} dir{'s' if total_dirs != 1 else ''}"
-                    if include_videos:
-                        stats += f" · {v_tot} video{'s' if v_tot != 1 else ''}"
-                    if include_photos:
-                        stats += f" · {p_tot} photo{'s' if p_tot != 1 else ''}"
-                    if include_extras and e_tot > 0:
-                        stats += f" · {e_tot} other"
-                    spinner.update(
-                        f"{theme.bold('Scanning…')} {stats} {theme.dim('· ' + current_dir)}"
-                    )
-
-                vids, phs, exts_found = discover_media(
-                    src,
-                    exclude_dirs=dest_roots,
-                    recursive=recursive,
-                    config=config,
-                    include_videos=include_videos,
-                    include_photos=include_photos,
-                    include_extras=include_extras,
-                    on_progress=on_crawl if use_spinner else None,
-                )
-                all_videos.extend(vids)
-                all_photos.extend(phs)
-                for key, found_list in exts_found.items():
-                    all_extras[key].extend(found_list)
-
-            total_extras = sum(len(v) for v in all_extras.values())
-            if all_videos or all_photos or total_extras:
-                # Group sibling photo stems by directory so Live Photo .aae/.xmp sidecars stay with the photo
-                photo_stems_by_dir: dict[Path, set[str]] = {}
-                for ph in all_photos:
-                    photo_stems_by_dir.setdefault(ph.parent, set()).add(ph.stem.lower())
-
-                # Process RAW photos before non-RAW in each directory so bare-stem .xmp sidecars pair with RAW first
-                all_photos.sort(
-                    key=lambda p: (
-                        str(p.parent).lower(),
-                        0 if p.suffix.lower() in config.photo.raw_extensions else 1,
-                        p.name.lower(),
-                    )
-                )
-
-                total_primary = len(all_videos) + len(all_photos) + total_extras
-                processed_primary = 0
-                all_video_sidecar_exts = config.all_video_sidecar_extensions
-
-                # 1. Videos (regular + 360)
-                for video in all_videos:
-                    processed_primary += 1
-                    spinner.update(
-                        f"{theme.bold('Reading metadata…')} {processed_primary}/{total_primary} "
-                        f"{theme.dim('· ' + video.name)}"
-                    )
-                    if video in seen_files:
-                        continue
-                    seen_files.add(video)
-
-                    sibling_photo_stems = photo_stems_by_dir.get(video.parent, set())
-                    sidecars = [
-                        s
-                        for s in find_video_sidecars(
-                            video,
-                            sibling_photo_stems,
-                            allowed_extensions=all_video_sidecar_exts,
-                        )
-                        if s not in seen_files
-                    ]
-                    shoot_dt, date_source = get_video_shoot_date(video, sidecars, date_priority=date_priority)
-                    is_360 = is_insta360_video(video, sidecars, video_360_cfg=config.video_360)
-                    type_cfg = config.video_360 if is_360 else config.video
-                    dest_dir = format_destination_dir(project_dir, type_cfg, video, shoot_dt)
-                    add_planned_bundle(
-                        video,
-                        sidecars,
-                        dest_dir,
-                        primary_category=type_cfg.label,
-                        shoot_dt=shoot_dt,
-                        date_source=date_source,
-                    )
-
-                # 2. Photos
-                for photo in all_photos:
-                    processed_primary += 1
-                    spinner.update(
-                        f"{theme.bold('Reading metadata…')} {processed_primary}/{total_primary} "
-                        f"{theme.dim('· ' + photo.name)}"
-                    )
-                    if photo in seen_files:
-                        continue
-                    seen_files.add(photo)
-
-                    sidecars = [
-                        s
-                        for s in find_photo_sidecars(photo, allowed_extensions=config.photo.sidecar_extensions)
-                        if s not in seen_files
-                    ]
-                    shoot_dt, date_source = get_photo_shoot_date(photo, sidecars, date_priority=date_priority)
-                    dest_dir = format_destination_dir(project_dir, config.photo, photo, shoot_dt)
-                    add_planned_bundle(
-                        photo,
-                        sidecars,
-                        dest_dir,
-                        primary_category=config.photo.label,
-                        shoot_dt=shoot_dt,
-                        date_source=date_source,
-                    )
-
-                # 3. Custom extra types defined in import_media.toml
-                for extra_cfg in config.extra_types:
-                    for fpath in all_extras.get(extra_cfg.key, []):
-                        processed_primary += 1
-                        spinner.update(
-                            f"{theme.bold('Reading metadata…')} {processed_primary}/{total_primary} "
-                            f"{theme.dim('· ' + fpath.name)}"
-                        )
-                        if fpath in seen_files:
-                            continue
-                        seen_files.add(fpath)
-
-                        sidecars = [
-                            s
-                            for s in find_photo_sidecars(fpath, allowed_extensions=extra_cfg.sidecar_extensions)
-                            if s not in seen_files
-                        ]
-                        embedded = extract_date_from_xml(sidecars) or extract_date_from_external_tools(fpath)
-                        shoot_dt, date_source = choose_shoot_date(fpath, embedded, date_priority=date_priority)
-                        dest_dir = format_destination_dir(project_dir, extra_cfg, fpath, shoot_dt)
-                        add_planned_bundle(
-                            fpath,
-                            sidecars,
-                            dest_dir,
-                            primary_category=extra_cfg.label,
-                            shoot_dt=shoot_dt,
-                            date_source=date_source,
-                        )
+        bundles = collect_planned_bundles(
+            valid_sources=valid_sources,
+            project_dir=project_dir,
+            dest_roots=dest_roots,
+            config=config,
+            date_priority=date_priority,
+            recursive=recursive,
+            include_videos=not args.photos_only,
+            include_photos=not args.videos_only,
+            include_extras=not args.videos_only and not args.photos_only,
+            theme=theme,
+            use_spinner=use_spinner,
+        )
     except KeyboardInterrupt:
         print(f"\n{theme.red('Cancelled by user.')}", file=sys.stderr)
         return 130
@@ -2705,16 +2980,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("No media files found.")
         return 0
 
-    if sort_order == "smallest":
-        bundles.sort(key=lambda b: (sum(item.size for item in b), b[0].src.name.lower()))
-    elif sort_order == "largest":
-        bundles.sort(key=lambda b: (-sum(item.size for item in b), b[0].src.name.lower()))
-    elif sort_order == "date":
-        bundles.sort(key=lambda b: (b[0].shoot_dt.replace(tzinfo=None), b[0].src.name.lower()))
-
-    plan: list[PlannedTransfer] = [item for bundle in bundles for item in bundle]
-
-    # Compute upfront counts and sizes by category & extension
+    plan = sort_bundles(bundles, sort_order)
     planned_by_cat: dict[str, Counter[str]] = {}
     planned_bytes_by_cat: dict[str, Counter[str]] = {}
     for item in plan:
@@ -2723,38 +2989,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     total_files = len(plan)
     total_bytes = sum(item.size for item in plan)
-    op_verb = "MOVE" if args.move else "COPY"
     cat_order = config.category_order
 
-    # Header & upfront breakdown
-    mode_tags: list[str] = []
-    if args.dry_run:
-        mode_tags.append(theme.yellow("[DRY RUN]"))
-    if args.force:
-        mode_tags.append(theme.yellow("[FORCE]"))
-    tag_suffix = (" " + " ".join(mode_tags)) if mode_tags else ""
-    print(f"{theme.bold_cyan('shootkit · import_media')}{tag_suffix}")
-    header_rows: list[tuple[str, str]] = [("Project:", str(project_dir))]
-    if config.config_path is not None:
-        try:
-            cfg_display = str(config.config_path.relative_to(project_dir))
-        except ValueError:
-            cfg_display = str(config.config_path)
-        header_rows.append(("Config:", cfg_display))
-    else:
-        header_rows.append(("Config:", "defaults"))
-
-    if verbose:
-        for type_cfg in config.all_types:
-            dest_base = project_dir / Path(type_cfg.destination)
-            fmt = type_cfg.folder_format.strip("/")
-            dest_display = f"{dest_base}/{fmt}" if fmt else str(dest_base)
-            header_rows.append((f"{type_cfg.label}:", dest_display))
-
-    label_width = max(len(lbl) for lbl, _ in header_rows)
-    for lbl, val in header_rows:
-        print(f"{theme.dim(f'{lbl:<{label_width}}')} {val}")
-    print()
+    print_header(theme, project_dir, config, verbose=verbose, dry_run=args.dry_run, force=args.force)
     if not use_live_ui:
         print_type_counts(
             theme,
@@ -2767,120 +3004,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print()
 
-    copied_count = 0
-    resumed_count = 0
-    skipped_count = 0
-    renamed_count = 0
-    copied_by_cat: Counter[str] = Counter()
-    skipped_by_cat: Counter[str] = Counter()
-    done_ext_by_cat: dict[str, Counter[str]] = {}
-
-    start_time = time.monotonic()
-
     try:
-        with TransferUI(
-            theme=theme,
-            total_files=total_files,
-            total_bytes=total_bytes,
-            live=use_live_ui,
-            op_verb=op_verb,
+        stats, elapsed = execute_plan(
+            plan=plan,
+            project_dir=project_dir,
             planned_by_cat=planned_by_cat,
             planned_bytes_by_cat=planned_bytes_by_cat,
-            category_order=cat_order,
-            max_scroll_lines=scroll_lines,
-        ) as ui:
-            for item in plan:
-                res = resolve_destination_path(item.src, item.dest_dir, force=args.force)
-                dest_path = res.dest_path
-                action = res.action
-                rel_dest = dest_path.relative_to(project_dir)
-
-                if action == "skip":
-                    # Clean up any leftover .part file next to a completed destination
-                    if not args.dry_run:
-                        stray_part = get_part_path(dest_path)
-                        if stray_part.exists():
-                            with contextlib.suppress(OSError):
-                                stray_part.unlink()
-                    skipped_count += 1
-                    skipped_by_cat[item.category] += 1
-                    done_ext_by_cat.setdefault(item.category, Counter())[item.ext] += 1
-                    ui.mark_file_done(item.category, item.ext)
-                    ui.advance_bytes(item.size, category=item.category, transferred=False)
-                    ui.add_completed("skip", item.src.name, rel_dest, "(already exists)")
-                    continue
-
-                extra_parts: list[str] = []
-                if verbose and item.is_primary:
-                    extra_parts.append(f"[{item.shoot_dt.strftime('%Y-%m-%d')} via {item.date_source}]")
-                if action == "resume":
-                    extra_parts.append(f"(resumed from {format_bytes(res.resume_offset)})")
-                if action == "force" and res.overwrites:
-                    extra_parts.append("(overwritten)")
-                if res.renamed:
-                    extra_parts.append("(renamed)")
-                    renamed_count += 1
-                extra_str = " ".join(extra_parts)
-
-                if args.dry_run:
-                    copied_count += 1
-                    if action == "resume":
-                        resumed_count += 1
-                    copied_by_cat[item.category] += 1
-                    done_ext_by_cat.setdefault(item.category, Counter())[item.ext] += 1
-                    ui.mark_file_done(item.category, item.ext)
-                    ui.advance_bytes(item.size, category=item.category, transferred=True)
-                    ui.add_completed(action, item.src.name, rel_dest, extra_str)
-                    continue
-
-                item.dest_dir.mkdir(parents=True, exist_ok=True)
-                file_done = res.resume_offset
-                if res.resume_offset > 0:
-                    ui.advance_bytes(res.resume_offset, category=item.category, transferred=False)
-
-                active_verb = "RESUME" if action == "resume" else ("FORCE" if action == "force" else op_verb)
-                ui.set_active(item.src.name, rel_dest, file_done, item.size, verb=active_verb)
-                ui.render(force=True)
-
-                def on_chunk(
-                    nbytes: int,
-                    fname: str = item.src.name,
-                    rdest: Path = rel_dest,
-                    fsize: int = item.size,
-                    verb: str = active_verb,
-                    cat: str = item.category,
-                ) -> None:
-                    nonlocal file_done
-                    file_done += nbytes
-                    ui.advance_bytes(nbytes, category=cat, transferred=True)
-                    ui.set_active(fname, rdest, file_done, fsize, verb=verb)
-                    ui.render()
-
-                if args.move:
-                    move_file_with_progress(
-                        item.src,
-                        dest_path,
-                        item.size,
-                        on_chunk,
-                        resume_offset=res.resume_offset,
-                        promote_existing=res.promote_existing,
-                    )
-                else:
-                    copy_file_with_progress(
-                        item.src,
-                        dest_path,
-                        on_chunk,
-                        resume_offset=res.resume_offset,
-                        promote_existing=res.promote_existing,
-                    )
-
-                copied_count += 1
-                if action == "resume":
-                    resumed_count += 1
-                copied_by_cat[item.category] += 1
-                done_ext_by_cat.setdefault(item.category, Counter())[item.ext] += 1
-                ui.mark_file_done(item.category, item.ext)
-                ui.add_completed(action, item.src.name, rel_dest, extra_str)
+            cat_order=cat_order,
+            args=args,
+            verbose=verbose,
+            scroll_lines=scroll_lines,
+            theme=theme,
+            use_live_ui=use_live_ui,
+        )
     except KeyboardInterrupt:
         print(
             f"\n{theme.red('Cancelled by user.')} "
@@ -2889,38 +3025,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 130
 
-    elapsed = time.monotonic() - start_time
-    verb_past = "moved" if args.move else "copied"
-    prefix = "[DRY RUN] Would have " if args.dry_run else ""
-
-    print()
-    summary_parts = [f"{prefix}{verb_past} {copied_count}"]
-    if resumed_count:
-        summary_parts.append(f"resumed {resumed_count}")
-    summary_parts.append(f"skipped {skipped_count}")
-    if renamed_count:
-        summary_parts.append(f"renamed {renamed_count}")
-    summary_parts.append(format_bytes(total_bytes))
-    if not args.dry_run:
-        summary_parts.append(f"in {format_duration(elapsed)}")
-
-    print(f"{theme.bold_green('Summary')} {theme.dim('(' + ' · '.join(summary_parts) + ')')}")
-    for cat in cat_order:
-        ext_counts = planned_by_cat.get(cat)
-        if not ext_counts:
-            continue
-        ext_bytes = planned_bytes_by_cat.get(cat, Counter())
-        done_exts = done_ext_by_cat.get(cat, Counter())
-        cat_total = sum(ext_counts.values())
-        cat_done = sum(done_exts.values())
-        cat_size = format_bytes(sum(ext_bytes.values()))
-        ext_summary = _format_ext_breakdown(ext_counts, ext_bytes, done_ext_counts=done_exts)
-        c_cnt = copied_by_cat.get(cat, 0)
-        s_cnt = skipped_by_cat.get(cat, 0)
-        status_bits = f"{c_cnt} {verb_past}" + (f", {s_cnt} skipped" if s_cnt else "")
-        count_col = f"{cat_done}/{cat_total}"
-        print(f"  {cat:<11} {count_col:>7}  {cat_size:>9}  {status_bits:<22} {theme.dim(f'({ext_summary})')}")
-
+    print_summary(
+        theme=theme,
+        stats=stats,
+        planned_by_cat=planned_by_cat,
+        planned_bytes_by_cat=planned_bytes_by_cat,
+        cat_order=cat_order,
+        total_bytes=total_bytes,
+        elapsed=elapsed,
+        move=args.move,
+        dry_run=args.dry_run,
+    )
     return 0
 
 

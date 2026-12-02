@@ -464,5 +464,47 @@ class TestLivePtyDisplay(ImportMediaTestBase):
         self.assertEqual(len(interior_rows), 3)
 
 
+class TestScaleAndMoveAndEdgeCases(ImportMediaTestBase):
+    def test_large_flat_folder_sidecar_index_and_filename_short_circuit(self) -> None:
+        """Verify O(N) DirectorySidecarIndex pairs hundreds of photos/videos accurately and quickly."""
+        src = self.tmp_path / "big_card"
+        src.mkdir()
+
+        for i in range(1, 101):
+            (src / f"2026-10-23_DSC{i:04d}.ARW").write_bytes(b"arw")
+            (src / f"2026-10-23_DSC{i:04d}.JPG").write_bytes(b"jpg")
+            (src / f"2026-10-23_DSC{i:04d}.XMP").write_text("<xmp/>", encoding="utf-8")
+        for i in range(1, 21):
+            (src / f"2026-10-23_C{i:04d}.MP4").write_bytes(b"mp4")
+            (src / f"2026-10-23_C{i:04d}M01.XML").write_text("<meta/>", encoding="utf-8")
+
+        res = self.run_import("--date-priority", "filename", str(src))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("copied 340", res.stdout)
+
+        arw_dir = self.proj / "01_source_files/02_photo/10/23/ARW"
+        jpg_dir = self.proj / "01_source_files/02_photo/10/23/JPG"
+        vid_dir = self.proj / "01_source_files/00_video/10/23"
+        self.assertEqual(len(list(arw_dir.glob("*.ARW"))), 100)
+        self.assertEqual(len(list(arw_dir.glob("*.XMP"))), 100)
+        self.assertEqual(len(list(jpg_dir.glob("*.JPG"))), 100)
+        self.assertEqual(len(list(vid_dir.glob("*.MP4"))), 20)
+        self.assertEqual(len(list(vid_dir.glob("*M01.XML"))), 20)
+
+    def test_move_and_empty_folder_format(self) -> None:
+        src = self.tmp_path / "move_src"
+        src.mkdir()
+        clip = src / "2026-10-23_clip.mp4"
+        clip.write_bytes(b"move me")
+
+        flat_cfg = self.proj / "flat.toml"
+        flat_cfg.write_text('[types.video]\nfolder_format = ""\n', encoding="utf-8")
+
+        res = self.run_import("--move", "-c", str(flat_cfg), str(src))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(clip.exists())
+        self.assertEqual((self.proj / "01_source_files/00_video/2026-10-23_clip.mp4").read_bytes(), b"move me")
+
+
 if __name__ == "__main__":
     unittest.main()
