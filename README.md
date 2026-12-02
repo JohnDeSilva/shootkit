@@ -1,6 +1,9 @@
-# shootkit
+# ShootKit
 
 Templates and scripts for photography, cinematography, and videography workflows.
+
+> [!NOTE]
+> Templates and scripts are subject to change based on my whims.
 
 ## Project Template
 
@@ -103,7 +106,7 @@ Summary (copied 19 · skipped 1 · 18.42 GB · in 00:44)
 | --- | --- | --- |
 | `sources` | *(required unless `--init-config`)* | One or more source folders to search for media files and associated metadata. |
 | `-p`, `--project PATH` | Current working directory | Project folder that all `destination` paths are resolved relative to. |
-| `-c`, `--config PATH` | `<project>/import_media.toml` | Path to a TOML config file (falls back to built-in defaults if absent). |
+| `-c`, `--config PATH` | `<project>/import_media.toml` | Path to a TOML config file (checks `<project>/import_media.toml`, then `<script_dir>/import_media.toml`, then falls back to built-in defaults). |
 | `--init-config` | `false` | Generate a commented default `import_media.toml` (at `--config` or `<project>/import_media.toml`) and exit. Combine with `-f` / `--force` to overwrite an existing config. |
 | `-n`, `--dry-run` | `false` | Preview what would be copied, resumed, or skipped without creating folders or copying files. |
 | `--no-recursive` | `false` | Only search the top level of each source folder (overrides `recursive` in config). |
@@ -113,7 +116,7 @@ Summary (copied 19 · skipped 1 · 18.42 GB · in 00:44)
 | `--photos-only` | `false` | Only import photo files and their sidecars. Mutually exclusive with `--videos-only`. |
 | `--date-priority MODE` | `auto` *(or config value)* | How to resolve shoot date when both filename date and metadata/created time exist: `auto`, `filename`, `metadata`, or `earliest`. |
 | `--sort ORDER` | `smallest` *(or config value)* | Bundle transfer order (primary file + sidecars kept together): `smallest`, `largest`, `date`, or `default`. |
-| `--scroll-lines N` | `10` *(or config value)* | Max number of recent/active files shown in the live scrolling box. |
+| `--scroll-lines N` | `10` *(or config value)* | Max number of recent/active files shown in the live scrolling box (integer `>= 1`). |
 | `--plain` | `false` | Disable the live progress bar/spinner and print plain line-by-line output. |
 | `-v`, `--verbose` | `false` *(or config value)* | Display destination paths for each file type in the header and show each file's detected shoot date and metadata source. |
 | `-h`, `--help` | — | Show CLI help and exit. |
@@ -121,25 +124,57 @@ Summary (copied 19 · skipped 1 · 18.42 GB · in 00:44)
 Examples:
 
 ```bash
-./import_media.py --dry-run -v /Volumes/SD_CARD        # Preview copies and detected date sources
+./import_media.py --dry-run -v /Volumes/SD_CARD        # Preview copies, destination paths, and detected date sources
 ./import_media.py --videos-only /Volumes/SD_CARD       # Only import videos (regular + 360)
 ./import_media.py --photos-only /Volumes/SD_CARD       # Only import photos
 ./import_media.py --date-priority filename /path/src   # Prefer filename date over metadata
+./import_media.py --sort largest --scroll-lines 15 /path/src  # Copy largest bundles first with 15 visible lines
+./import_media.py --move /Volumes/SD_CARD              # Move files instead of copying
 ./import_media.py --force /path/src                    # Re-copy everything from scratch
 ./import_media.py --init-config                        # Generate a commented default import_media.toml
-./import_media.py -p /path/to/project /path/src        # Target a specific project directory
+./import_media.py -p /path/to/project -c custom.toml /path/src  # Use a specific project directory and config file
 ```
 
 ### Configuration (`import_media.toml`)
 
-File extensions, destination folders, and folder structure formatting are configured in `project_template/import_media.toml` (loaded automatically from the project directory, or overridden with `-c` / `--config`). If no `.toml` file exists, `import_media.py` automatically uses the built-in defaults. You can generate a commented starter config anytime with `./import_media.py --init-config` (or `--init-config --force` to overwrite an existing file, or `--init-config -c path/to/custom.toml`).
+General import behavior, file extensions, destination folders, and folder structure formatting are configured in `project_template/import_media.toml`. When `-c` / `--config` is not passed, `import_media.py` checks `<project>/import_media.toml`, then `import_media.toml` next to the script, and otherwise falls back to built-in defaults. Generate a commented starter config anytime with `./import_media.py --init-config` (add `-f` / `--force` to overwrite an existing file, or `-c path/to/custom.toml` to write to a custom path).
 
-Each `[types.<name>]` section defines:
-- `destination` — target folder relative to the project folder, which defaults to the directory the script is run from or can be set via `-p` / `--project` (e.g., `01_source_files/00_video`)
-- `folder_format` — subfolder template using `{year}`, `{month}`, `{day}`, `{date}`, `{file_type}` (uppercase ext), or `{ext}` (lowercase ext)
-- `extensions`, `raw_extensions`, and `sidecar_extensions` — file extensions associated with that type
+#### `[general]`
 
-You can also add custom `[types.<name>]` sections (for example `[types.audio]` pointing at `01_source_files/01_audio`).
+CLI flags override these settings when explicitly passed:
+
+| Key | Default | Values | CLI Override | Description |
+| --- | --- | --- | --- | --- |
+| `date_priority` | `"auto"` | `"auto"`, `"filename"`, `"metadata"`, `"earliest"` | `--date-priority` | How to resolve shoot date when both filename date and metadata/created time exist. |
+| `sort_order` | `"smallest"` | `"smallest"`, `"largest"`, `"date"`, `"default"` | `--sort` | Transfer order for media bundles (primary file + sidecars kept together). |
+| `recursive` | `true` | `true` / `false` | `--no-recursive` | Search subdirectories inside source folders. |
+| `verbose` | `false` | `true` / `false` | `-v` / `--verbose` | Always show destination paths per file type in the header and each file's detected shoot date and metadata source. |
+| `scroll_lines` | `10` | Integer `>= 1` | `--scroll-lines` | Max number of recent/active files shown in the live scrolling box. |
+
+#### `[types.<name>]`
+
+Built-in sections are `[types.video]`, `[types.video_360]`, and `[types.photo]`. Any omitted section or key inherits its built-in default.
+
+| Key | Required | Description |
+| --- | --- | --- |
+| `label` | No | Display name used in headers, live progress, and summary (e.g., `"Videos"`, `"360 Videos"`, `"Photos"`; custom types default to the title-cased section name). |
+| `destination` | Custom types | Target folder relative to the project folder, which defaults to the directory the script is run from or can be set via `-p` / `--project` (e.g., `"01_source_files/00_video"`). |
+| `folder_format` | No | Subfolder template relative to `destination` using `{year}`, `{month}`, `{day}`, `{date}`, `{file_type}` (uppercase ext), or `{ext}` (lowercase ext). Set to `""` to place files directly in `destination`. Defaults to `"{month}/{day}"` (`"{month}/{day}/{file_type}"` for `photo`). |
+| `extensions` | Custom types | List of primary file extensions (case-insensitive, with or without leading `.`). |
+| `raw_extensions` | No | List of RAW photo extensions (e.g., `[".arw", ".cr3", ".dng"]`). Processed before `extensions` in the same folder so bare-stem `.xmp` sidecars stay paired with the RAW file. |
+| `sidecar_extensions` | No | List of sidecar/metadata extensions paired with matching primary files and copied into the same destination folder. |
+| `detect_insta360_naming` | No | Boolean (`[types.video_360]`, default `true`). Routes Insta360 MP4 clips (`VID_YYYYMMDD_HHMMSS_00_001.mp4`, `PRO_VID_*`) and videos paired with `.lrv`/`.insprj` sidecars to `video_360`. |
+
+You can also add custom `[types.<name>]` sections by providing at least `destination` and `extensions`:
+
+```toml
+[types.audio]
+label = "Audio"
+destination = "01_source_files/01_audio"
+folder_format = "{month}/{day}"
+extensions = [".wav", ".aif", ".mp3", ".flac"]
+sidecar_extensions = [".xml"]
+```
 
 ### Resumable Transfers
 
