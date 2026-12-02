@@ -386,10 +386,10 @@ class TestTomlConfigAndSorting(ImportMediaTestBase):
             ],
         )
 
-        # Custom config with custom [types.audio] and folder_format
+        # Custom config with custom [types.audio], folder_format, and verbose = true
         custom = self.proj / "custom.toml"
         custom.write_text(
-            '[general]\nsort_order = "date"\n\n'
+            '[general]\nsort_order = "date"\nverbose = true\n\n'
             '[types.audio]\nlabel = "Audio"\ndestination = "01_source_files/01_audio"\n'
             'folder_format = "{date}"\nextensions = [".wav"]\n',
             encoding="utf-8",
@@ -397,6 +397,17 @@ class TestTomlConfigAndSorting(ImportMediaTestBase):
         r_custom = self.run_import("-c", str(custom), str(src))
         self.assertEqual(r_custom.returncode, 0, r_custom.stderr)
         self.assertTrue((self.proj / "01_source_files/01_audio/2026-10-23/2026-10-23_boom.wav").is_file())
+        # verbose = true in TOML prints resolved destination paths for all types in header
+        self.assertIn(f"{self.proj / '01_source_files/00_video'}/{{month}}/{{day}}", r_custom.stdout)
+        self.assertIn(f"{self.proj / '01_source_files/03_360_video'}/{{month}}/{{day}}", r_custom.stdout)
+        self.assertIn(f"{self.proj / '01_source_files/02_photo'}/{{month}}/{{day}}/{{file_type}}", r_custom.stdout)
+        self.assertIn(f"{self.proj / '01_source_files/01_audio'}/{{date}}", r_custom.stdout)
+        self.assertIn("[2026-10-23 via filename]", r_custom.stdout)
+
+        # Invalid --scroll-lines fails cleanly
+        r_bad_sl = self.run_import("--scroll-lines", "0", str(src))
+        self.assertEqual(r_bad_sl.returncode, 1)
+        self.assertIn("--scroll-lines must be >= 1", r_bad_sl.stderr)
 
 
 class TestLivePtyDisplay(ImportMediaTestBase):
@@ -404,16 +415,17 @@ class TestLivePtyDisplay(ImportMediaTestBase):
         src = self.tmp_path / "card"
         src.mkdir()
         (src / "2026-10-23_clip.mp4").write_bytes(b"\x00" * (1024 * 1024))
-        (src / "2026-10-23_photo.arw").write_bytes(b"\x01" * 256_000)
+        for i in range(1, 7):
+            (src / f"2026-10-23_photo_{i:02d}.arw").write_bytes(b"\x01" * 256_000)
 
         master_fd, slave_fd = pty.openpty()
         proc = subprocess.Popen(
-            ["./import_media.py", str(src)],
+            ["./import_media.py", "--scroll-lines", "3", str(src)],
             cwd=self.proj,
             stdin=slave_fd,
             stdout=slave_fd,
             stderr=slave_fd,
-            env=dict(os.environ, COLUMNS="90", LINES="24"),
+            env=dict(os.environ, COLUMNS="90", LINES="30"),
             close_fds=True,
         )
         os.close(slave_fd)
@@ -442,12 +454,14 @@ class TestLivePtyDisplay(ImportMediaTestBase):
         self.assertIn("100.0%", clean)
         # Live per-type completed counts and sizes appear in the dashboard and summary
         self.assertIn("MP4: 1/1 · 1.0 MB", clean)
-        self.assertIn("ARW: 1/1 · 250.0 KB", clean)
-        self.assertIn("1/1", clean)
+        self.assertIn("ARW: 6/6 · 1.5 MB", clean)
         idx = clean.rfind("┌─ Copying Files")
         self.assertGreaterEqual(idx, 0)
         box_lines = [ln for ln in clean[idx:].splitlines() if ln.startswith(("┌", "│", "└"))]
         self.assertEqual(len({len(ln) for ln in box_lines}), 1)
+        # --scroll-lines 3 -> exactly 3 interior │ rows
+        interior_rows = [ln for ln in box_lines if ln.startswith("│")]
+        self.assertEqual(len(interior_rows), 3)
 
 
 if __name__ == "__main__":

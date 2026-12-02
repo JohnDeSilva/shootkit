@@ -350,6 +350,8 @@ class ImportConfig:
     date_priority: str
     sort_order: str
     recursive: bool
+    verbose: bool
+    scroll_lines: int
     video: MediaTypeConfig
     video_360: MediaTypeConfig
     photo: MediaTypeConfig
@@ -383,6 +385,8 @@ def default_config() -> ImportConfig:
         date_priority="auto",
         sort_order="smallest",
         recursive=True,
+        verbose=False,
+        scroll_lines=10,
         video=MediaTypeConfig(
             key="video",
             label="Videos",
@@ -503,6 +507,9 @@ def render_default_toml() -> str:
         f'date_priority = "{cfg.date_priority}"  # auto | filename | metadata | earliest\n'
         f'sort_order = "{cfg.sort_order}"  # smallest | largest | date | default (bundle transfer order)\n'
         f"recursive = {'true' if cfg.recursive else 'false'}  # Search subdirectories inside source folders\n"
+        f"verbose = {'true' if cfg.verbose else 'false'}  "
+        "# Show destination paths per file type and detected date sources\n"
+        f"scroll_lines = {cfg.scroll_lines}  # Max files shown in the live scrolling box\n"
         "\n"
         "# Standard video clips (cameras, drones, phones, screen recordings) and their sidecars.\n"
         "[types.video]\n"
@@ -590,6 +597,13 @@ def load_config(explicit_path: Path | None, project_dir: Path) -> ImportConfig:
             cfg.sort_order = so
         if "recursive" in general:
             cfg.recursive = bool(general["recursive"])
+        if "verbose" in general:
+            cfg.verbose = bool(general["verbose"])
+        if "scroll_lines" in general:
+            sl = general["scroll_lines"]
+            if isinstance(sl, bool) or not isinstance(sl, int) or sl < 1:
+                raise ValueError(f"Invalid general.scroll_lines {sl!r} in {resolved_cfg} (expected integer >= 1)")
+            cfg.scroll_lines = sl
 
     types_tbl = data.get("types", {})
     if isinstance(types_tbl, dict):
@@ -1854,6 +1868,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--scroll-lines",
+        type=int,
+        default=None,
+        help="Max files shown in the live scrolling box, overriding scroll_lines from config (default: 10).",
+    )
+    parser.add_argument(
         "--plain",
         action="store_true",
         help="Disable live progress UI and print plain line-by-line output.",
@@ -1862,7 +1882,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "-v",
         "--verbose",
         action="store_true",
-        help="Show how each file's shoot date was detected.",
+        help="Show destination paths per file type and how each file's shoot date was detected.",
     )
     return parser.parse_args(argv)
 
@@ -2178,6 +2198,7 @@ class TransferUI:
         planned_by_cat: dict[str, Counter[str]],
         planned_bytes_by_cat: dict[str, Counter[str]],
         category_order: Sequence[str],
+        max_scroll_lines: int = 10,
     ) -> None:
         self.theme = theme
         self.total_files = max(1, total_files)
@@ -2187,6 +2208,7 @@ class TransferUI:
         self.planned_by_cat = planned_by_cat
         self.planned_bytes_by_cat = planned_bytes_by_cat
         self.active_categories = [c for c in category_order if planned_by_cat.get(c)]
+        self.max_scroll_lines = max(1, max_scroll_lines)
 
         self.completed_files = 0
         self.completed_bytes = 0
@@ -2197,7 +2219,7 @@ class TransferUI:
         self.last_draw = 0.0
         self.spinner_idx = 0
 
-        self.scroll_lines = 8
+        self.scroll_lines = self.max_scroll_lines
         self.history: deque[str] = deque(maxlen=self.scroll_lines)
         self.active_line: str | None = None
         self.drawn_height = 0
@@ -2206,7 +2228,7 @@ class TransferUI:
         if self.live:
             term = shutil.get_terminal_size(fallback=(100, 24))
             overhead = len(self.active_categories) + 8
-            self.scroll_lines = max(1, min(8, self.total_files, term.lines - overhead))
+            self.scroll_lines = max(1, min(self.max_scroll_lines, self.total_files, term.lines - overhead))
             self.history = deque(maxlen=self.scroll_lines)
             sys.stdout.write("\x1b[?25l")
             sys.stdout.flush()
@@ -2461,6 +2483,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     date_priority = args.date_priority or config.date_priority
     sort_order = args.sort or config.sort_order
     recursive = False if args.no_recursive else config.recursive
+    verbose = args.verbose or config.verbose
+    scroll_lines = args.scroll_lines if args.scroll_lines is not None else config.scroll_lines
+    if scroll_lines < 1:
+        print("Error: --scroll-lines must be >= 1.", file=sys.stderr)
+        return 1
 
     is_tty = sys.stdout.isatty()
     use_color = is_tty and not args.plain and ("NO_COLOR" not in os.environ)
@@ -2707,15 +2734,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         mode_tags.append(theme.yellow("[FORCE]"))
     tag_suffix = (" " + " ".join(mode_tags)) if mode_tags else ""
     print(f"{theme.bold_cyan('shootkit · import_media')}{tag_suffix}")
-    print(f"{theme.dim('Project:')} {project_dir}")
+    header_rows: list[tuple[str, str]] = [("Project:", str(project_dir))]
     if config.config_path is not None:
         try:
             cfg_display = str(config.config_path.relative_to(project_dir))
         except ValueError:
             cfg_display = str(config.config_path)
-        print(f"{theme.dim('Config: ')} {cfg_display}")
+        header_rows.append(("Config:", cfg_display))
     else:
-        print(f"{theme.dim('Config: ')} defaults")
+        header_rows.append(("Config:", "defaults"))
+
+    if verbose:
+        for type_cfg in config.all_types:
+            dest_base = project_dir / Path(type_cfg.destination)
+            fmt = type_cfg.folder_format.strip("/")
+            dest_display = f"{dest_base}/{fmt}" if fmt else str(dest_base)
+            header_rows.append((f"{type_cfg.label}:", dest_display))
+
+    label_width = max(len(lbl) for lbl, _ in header_rows)
+    for lbl, val in header_rows:
+        print(f"{theme.dim(f'{lbl:<{label_width}}')} {val}")
     print()
     if not use_live_ui:
         print_type_counts(
@@ -2749,6 +2787,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             planned_by_cat=planned_by_cat,
             planned_bytes_by_cat=planned_bytes_by_cat,
             category_order=cat_order,
+            max_scroll_lines=scroll_lines,
         ) as ui:
             for item in plan:
                 res = resolve_destination_path(item.src, item.dest_dir, force=args.force)
@@ -2772,7 +2811,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     continue
 
                 extra_parts: list[str] = []
-                if args.verbose and item.is_primary:
+                if verbose and item.is_primary:
                     extra_parts.append(f"[{item.shoot_dt.strftime('%Y-%m-%d')} via {item.date_source}]")
                 if action == "resume":
                     extra_parts.append(f"(resumed from {format_bytes(res.resume_offset)})")

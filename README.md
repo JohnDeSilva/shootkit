@@ -113,8 +113,9 @@ Summary (copied 19 · skipped 1 · 18.42 GB · in 00:44)
 | `--photos-only` | `false` | Only import photo files and their sidecars. Mutually exclusive with `--videos-only`. |
 | `--date-priority MODE` | `auto` *(or config value)* | How to resolve shoot date when both filename date and metadata/created time exist: `auto`, `filename`, `metadata`, or `earliest`. |
 | `--sort ORDER` | `smallest` *(or config value)* | Bundle transfer order (primary file + sidecars kept together): `smallest`, `largest`, `date`, or `default`. |
+| `--scroll-lines N` | `10` *(or config value)* | Max number of recent/active files shown in the live scrolling box. |
 | `--plain` | `false` | Disable the live progress bar/spinner and print plain line-by-line output. |
-| `-v`, `--verbose` | `false` | Show the detected shoot date and metadata source for each media file. |
+| `-v`, `--verbose` | `false` *(or config value)* | Display destination paths for each file type in the header and show each file's detected shoot date and metadata source. |
 | `-h`, `--help` | — | Show CLI help and exit. |
 
 Examples:

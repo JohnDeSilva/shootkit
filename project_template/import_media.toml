@@ -21,6 +21,8 @@
 date_priority = "auto"  # auto | filename | metadata | earliest
 sort_order = "smallest"  # smallest | largest | date | default (bundle transfer order)
 recursive = true  # Search subdirectories inside source folders
+verbose = false  # Show destination paths per file type and detected date sources
+scroll_lines = 10  # Max files shown in the live scrolling box
 
 # Standard video clips (cameras, drones, phones, screen recordings) and their sidecars.
 [types.video]
