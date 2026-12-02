@@ -15,6 +15,7 @@ Run from inside the project folder and pass one or more source folders to search
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import os
 import re
@@ -22,10 +23,13 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
+from collections import Counter, deque
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 VIDEO_EXTENSIONS: Set[str] = {
     ".mp4",
@@ -1170,12 +1174,374 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--plain",
+        action="store_true",
+        help="Disable live progress UI and print plain line-by-line output.",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
         help="Show how each file's shoot date was detected.",
     )
     return parser.parse_args(argv)
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+CATEGORY_ORDER = ("Videos", "360 Videos", "Photos", "Metadata")
+
+
+class Theme:
+    """Minimal ANSI color helper (automatically disabled when non-TTY or NO_COLOR is set)."""
+
+    def __init__(self, enabled: bool) -> None:
+        self.enabled = enabled
+
+    def _wrap(self, code: str, text: str) -> str:
+        return f"\x1b[{code}m{text}\x1b[0m" if self.enabled else text
+
+    def bold(self, text: str) -> str:
+        return self._wrap("1", text)
+
+    def dim(self, text: str) -> str:
+        return self._wrap("2", text)
+
+    def cyan(self, text: str) -> str:
+        return self._wrap("36", text)
+
+    def bold_cyan(self, text: str) -> str:
+        return self._wrap("1;36", text)
+
+    def green(self, text: str) -> str:
+        return self._wrap("32", text)
+
+    def bold_green(self, text: str) -> str:
+        return self._wrap("1;32", text)
+
+    def yellow(self, text: str) -> str:
+        return self._wrap("33", text)
+
+    def magenta(self, text: str) -> str:
+        return self._wrap("35", text)
+
+    def red(self, text: str) -> str:
+        return self._wrap("31", text)
+
+
+@dataclass
+class PlannedTransfer:
+    src: Path
+    dest_dir: Path
+    category: str
+    ext: str
+    size: int
+    is_primary: bool
+    shoot_dt: datetime
+    date_source: str
+
+
+def format_bytes(num_bytes: float) -> str:
+    """Format byte counts into human-readable units."""
+    val = float(max(0, num_bytes))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            if unit == "B":
+                return f"{int(val)} B"
+            if unit in ("GB", "TB"):
+                return f"{val:.2f} {unit}"
+            return f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{val:.2f} TB"
+
+
+def format_duration(seconds: float) -> str:
+    """Format seconds as MM:SS or H:MM:SS."""
+    secs = max(0, int(round(seconds)))
+    hours, rem = divmod(secs, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def visible_len(text: str) -> int:
+    return len(ANSI_RE.sub("", text))
+
+
+def truncate_ansi(text: str, max_width: int) -> str:
+    """Truncate a string containing ANSI escape codes to at most max_width visible chars."""
+    if max_width <= 0:
+        return ""
+    if visible_len(text) <= max_width:
+        return text
+
+    out: List[str] = []
+    vis = 0
+    limit = max(1, max_width - 1)
+    i = 0
+    n = len(text)
+    has_ansi = False
+
+    while i < n and vis < limit:
+        if text[i] == "\x1b":
+            m = ANSI_RE.match(text, i)
+            if m:
+                out.append(m.group(0))
+                i = m.end()
+                has_ansi = True
+                continue
+        out.append(text[i])
+        vis += 1
+        i += 1
+
+    out.append("…")
+    if has_ansi:
+        out.append("\x1b[0m")
+    return "".join(out)
+
+
+def copy_file_with_progress(src: Path, dst: Path, on_chunk: Callable[[int], None]) -> None:
+    """Copy src to dst in 1 MB chunks, reporting progress and preserving metadata."""
+    chunk_size = 1024 * 1024
+    try:
+        with src.open("rb") as fsrc, dst.open("wb") as fdst:
+            while True:
+                buf = fsrc.read(chunk_size)
+                if not buf:
+                    break
+                fdst.write(buf)
+                on_chunk(len(buf))
+        shutil.copystat(src, dst)
+    except BaseException:
+        # Remove partial destination file on error or Ctrl-C
+        try:
+            if dst.exists():
+                dst.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def move_file_with_progress(src: Path, dst: Path, size: int, on_chunk: Callable[[int], None]) -> None:
+    """Move src to dst, falling back to chunked copy + delete across devices."""
+    try:
+        os.rename(src, dst)
+        on_chunk(size)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        copy_file_with_progress(src, dst, on_chunk)
+        src.unlink()
+
+
+def print_type_counts(
+    theme: Theme,
+    items_by_category: Dict[str, Counter],
+    title: str,
+    total_files: int,
+    total_bytes: int,
+    copied_by_cat: Optional[Counter] = None,
+    skipped_by_cat: Optional[Counter] = None,
+) -> None:
+    """Render a clean breakdown of file counts by media category and uppercase extension."""
+    header_stats = f"{total_files} file{'s' if total_files != 1 else ''} · {format_bytes(total_bytes)}"
+    print(f"{theme.bold(title)} {theme.dim(f'({header_stats})')}")
+
+    cat_colors = {
+        "Videos": theme.cyan,
+        "360 Videos": theme.magenta,
+        "Photos": theme.green,
+        "Metadata": theme.yellow,
+    }
+
+    for cat in CATEGORY_ORDER:
+        ext_counts = items_by_category.get(cat)
+        if not ext_counts:
+            continue
+        cat_total = sum(ext_counts.values())
+        ext_summary = ", ".join(f"{ext}: {cnt}" for ext, cnt in sorted(ext_counts.items()))
+        color_fn = cat_colors.get(cat, theme.bold)
+        label = color_fn(f"{cat:<11}")
+        count_str = theme.bold(f"{cat_total:>4}")
+
+        detail_parts = [ext_summary]
+        if copied_by_cat is not None and skipped_by_cat is not None:
+            c_cnt = copied_by_cat.get(cat, 0)
+            s_cnt = skipped_by_cat.get(cat, 0)
+            if s_cnt > 0:
+                detail_parts.append(f"{c_cnt} copied, {s_cnt} skipped")
+
+        detail = theme.dim(f"({' · '.join(detail_parts)})")
+        print(f"  {label} {count_str}  {detail}")
+
+
+class TransferUI:
+    """Live terminal dashboard with a scrolling file feed and byte/file progress bar."""
+
+    def __init__(
+        self,
+        theme: Theme,
+        total_files: int,
+        total_bytes: int,
+        live: bool,
+        op_verb: str,
+    ) -> None:
+        self.theme = theme
+        self.total_files = max(1, total_files)
+        self.total_bytes = total_bytes
+        self.live = live
+        self.op_verb = op_verb
+
+        self.completed_files = 0
+        self.completed_bytes = 0
+        self.transferred_bytes = 0
+        self.start_time = time.monotonic()
+        self.last_draw = 0.0
+        self.spinner_idx = 0
+
+        self.scroll_lines = 8
+        self.history: Deque[str] = deque(maxlen=self.scroll_lines)
+        self.active_line: Optional[str] = None
+        self.drawn_height = 0
+
+    def __enter__(self) -> "TransferUI":
+        if self.live:
+            term = shutil.get_terminal_size(fallback=(100, 24))
+            self.scroll_lines = max(1, min(8, self.total_files, term.lines - 10))
+            self.history = deque(maxlen=self.scroll_lines)
+            sys.stdout.write("\x1b[?25l")
+            sys.stdout.flush()
+            self.render(force=True)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if self.live:
+            if exc_type is None:
+                self.active_line = None
+                self.render(force=True)
+            sys.stdout.write("\x1b[?25h")
+            sys.stdout.flush()
+
+    def set_active(self, name: str, rel_dest: Path, file_done: int, file_total: int) -> None:
+        if not self.live:
+            return
+        self.spinner_idx = (self.spinner_idx + 1) % len(SPINNER_FRAMES)
+        spinner = self.theme.bold_cyan(SPINNER_FRAMES[self.spinner_idx])
+        pct_str = ""
+        if file_total > 0 and file_done < file_total:
+            pct = (file_done / file_total) * 100.0
+            pct_str = " " + self.theme.cyan(f"({pct:4.0f}%)")
+        self.active_line = (
+            f" {spinner} {self.theme.cyan(f'{self.op_verb:<5}')} "
+            f"{self.theme.bold(name)} {self.theme.dim('->')} {rel_dest}{pct_str}"
+        )
+
+    def add_completed(self, status: str, name: str, rel_dest: Path, extra: str = "") -> None:
+        if status == "skip":
+            icon = self.theme.dim("·")
+            tag = self.theme.dim("SKIP ")
+            line = f" {icon} {tag} {self.theme.dim(name)} {self.theme.dim('->')} {self.theme.dim(str(rel_dest))}"
+            if extra:
+                line += f" {self.theme.dim(extra)}"
+        elif status == "rename":
+            icon = self.theme.yellow("✓")
+            tag = self.theme.yellow(f"{self.op_verb}*")
+            line = f" {icon} {tag:<5} {name} {self.theme.dim('->')} {rel_dest}"
+            if extra:
+                line += f" {self.theme.yellow(extra)}"
+        else:
+            icon = self.theme.green("✓")
+            tag = self.theme.green(f"{self.op_verb:<5}")
+            line = f" {icon} {tag} {name} {self.theme.dim('->')} {rel_dest}"
+            if extra:
+                line += f" {self.theme.dim(extra)}"
+
+        if self.live:
+            self.history.append(line)
+            self.active_line = None
+            self.render(force=True)
+        else:
+            print(line)
+
+    def advance_bytes(self, delta: int, transferred: bool = True) -> None:
+        self.completed_bytes += delta
+        if transferred:
+            self.transferred_bytes += delta
+
+    def _build_progress_line(self, cols: int) -> str:
+        if self.total_bytes > 0:
+            ratio = min(1.0, self.completed_bytes / self.total_bytes)
+        else:
+            ratio = min(1.0, self.completed_files / self.total_files)
+
+        elapsed = max(0.001, time.monotonic() - self.start_time)
+        speed = self.transferred_bytes / elapsed if self.transferred_bytes > 0 else 0.0
+        remaining_bytes = max(0, self.total_bytes - self.completed_bytes)
+
+        pct_text = f"{ratio * 100:5.1f}%"
+        files_text = f"{self.completed_files}/{self.total_files} files"
+        bytes_text = f"{format_bytes(self.completed_bytes)}/{format_bytes(self.total_bytes)}"
+
+        parts = [self.theme.bold(pct_text), files_text, bytes_text]
+        if speed > 0 and ratio < 1.0:
+            parts.append(f"{format_bytes(speed)}/s")
+            eta = remaining_bytes / speed
+            parts.append(f"ETA {format_duration(eta)}")
+        elif ratio >= 1.0:
+            parts.append(self.theme.bold_green(f"Done in {format_duration(elapsed)}"))
+
+        stats = " " + self.theme.dim(" · ").join(parts)
+        bar_width = max(12, min(36, cols - visible_len(stats) - 4))
+        filled = int(round(bar_width * ratio))
+        bar_fill = "█" * filled
+        bar_empty = "░" * (bar_width - filled)
+        bar_color = self.theme.green if ratio >= 1.0 else self.theme.cyan
+        bar = f"[{bar_color(bar_fill)}{self.theme.dim(bar_empty)}]"
+        return truncate_ansi(bar + stats, cols - 1)
+
+    def render(self, force: bool = False) -> None:
+        if not self.live:
+            return
+        now = time.monotonic()
+        if not force and (now - self.last_draw) < 0.05:
+            return
+        self.last_draw = now
+
+        term = shutil.get_terminal_size(fallback=(100, 24))
+        cols = max(50, term.columns)
+        inner_width = cols - 3
+
+        title_text = " Moving Files " if self.op_verb == "MOVE" else " Copying Files "
+        top_fill = max(0, cols - len(title_text) - 4)
+        top_border = self.theme.dim("┌─") + self.theme.bold(title_text) + self.theme.dim("─" * top_fill + "┐")
+        bottom_border = self.theme.dim("└" + "─" * max(0, cols - 3) + "┘")
+
+        visible_entries: List[str] = list(self.history)
+        if self.active_line is not None:
+            if len(visible_entries) >= self.scroll_lines:
+                visible_entries = visible_entries[-(self.scroll_lines - 1) :]
+            visible_entries.append(self.active_line)
+        else:
+            visible_entries = visible_entries[-self.scroll_lines :]
+
+        lines: List[str] = [top_border]
+        for idx in range(self.scroll_lines):
+            content = visible_entries[idx] if idx < len(visible_entries) else ""
+            clipped = truncate_ansi(content, inner_width)
+            pad = max(0, inner_width - visible_len(clipped))
+            lines.append(f"{self.theme.dim('│')}{clipped}{' ' * pad}{self.theme.dim('│')}")
+        lines.append(bottom_border)
+        lines.append(self._build_progress_line(cols))
+
+        buf: List[str] = []
+        if self.drawn_height > 0:
+            buf.append(f"\x1b[{self.drawn_height}A")
+        for ln in lines:
+            buf.append(f"\r\x1b[2K{ln}\n")
+        self.drawn_height = len(lines)
+        sys.stdout.write("".join(buf))
+        sys.stdout.flush()
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1206,8 +1572,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 1
         valid_sources.append(resolved)
 
+    is_tty = sys.stdout.isatty()
+    use_color = is_tty and not args.plain and ("NO_COLOR" not in os.environ)
+    use_live_ui = is_tty and not args.plain and not args.dry_run
+    theme = Theme(enabled=use_color)
+
     include_videos = not args.photos_only
     include_photos = not args.videos_only
+
+    if use_live_ui:
+        sys.stdout.write(theme.dim("Scanning source folders…"))
+        sys.stdout.flush()
 
     all_videos: List[Path] = []
     all_photos: List[Path] = []
@@ -1221,6 +1596,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         all_videos.extend(vids)
         all_photos.extend(phs)
+
+    if use_live_ui:
+        sys.stdout.write("\r\x1b[2K")
+        sys.stdout.flush()
 
     if not all_videos and not all_photos:
         print("No media files found.")
@@ -1240,45 +1619,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
     )
 
-    copied_count = 0
-    skipped_count = 0
-    renamed_count = 0
+    # Plan all transfers upfront so we have exact totals, byte size, and counts by type
+    plan: List[PlannedTransfer] = []
     seen_files: Set[Path] = set()
-    op_verb = "MOVE" if args.move else "COPY"
 
-    if args.dry_run:
-        print(f"[DRY RUN] Project: {project_dir}\n")
-
-    def transfer_bundle(primary: Path, sidecars: List[Path], dest_dir: Path, shoot_dt: datetime, date_source: str) -> None:
-        nonlocal copied_count, skipped_count, renamed_count
-        date_info = f"  [{shoot_dt.strftime('%Y-%m-%d')} via {date_source}]" if args.verbose else ""
-
-        for fpath in [primary] + sidecars:
+    def add_planned_bundle(
+        primary: Path,
+        sidecars: List[Path],
+        dest_dir: Path,
+        primary_category: str,
+        shoot_dt: datetime,
+        date_source: str,
+    ) -> None:
+        for idx, fpath in enumerate([primary] + sidecars):
             seen_files.add(fpath)
-            dest_path, action = resolve_destination_path(fpath, dest_dir)
-            rel_dest = dest_path.relative_to(project_dir)
-
-            if action == "skip":
-                skipped_count += 1
-                print(f"  SKIP  {fpath.name} -> {rel_dest} (already exists)")
-                continue
-
-            label = f"{op_verb}*" if action == "rename" else op_verb
-            suffix_info = date_info if fpath == primary else ""
-            if action == "rename":
-                suffix_info += " (renamed to avoid overwrite)"
-                renamed_count += 1
-
-            print(f"  {label:<5} {fpath.name} -> {rel_dest}{suffix_info}")
-
-            if not args.dry_run:
-                dest_dir.mkdir(parents=True, exist_ok=True)
-                if args.move:
-                    shutil.move(str(fpath), str(dest_path))
-                else:
-                    shutil.copy2(fpath, dest_path)
-
-            copied_count += 1
+            try:
+                fsize = fpath.stat().st_size
+            except OSError:
+                fsize = 0
+            plan.append(
+                PlannedTransfer(
+                    src=fpath,
+                    dest_dir=dest_dir,
+                    category=primary_category if idx == 0 else "Metadata",
+                    ext=fpath.suffix.lstrip(".").upper() or "FILE",
+                    size=fsize,
+                    is_primary=(idx == 0),
+                    shoot_dt=shoot_dt,
+                    date_source=date_source,
+                )
+            )
 
     # 1. Videos (regular + Insta360)
     for video in all_videos:
@@ -1291,9 +1661,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         shoot_dt, date_source = get_video_shoot_date(video, sidecars, date_priority=args.date_priority)
         month_dir = f"{shoot_dt.month:02d}"
         day_dir = f"{shoot_dt.day:02d}"
-        target_root = video_360_root if is_insta360_video(video, sidecars) else video_root
+        is_360 = is_insta360_video(video, sidecars)
+        target_root = video_360_root if is_360 else video_root
         dest_dir = target_root / month_dir / day_dir
-        transfer_bundle(video, sidecars, dest_dir, shoot_dt, date_source)
+        add_planned_bundle(
+            video,
+            sidecars,
+            dest_dir,
+            primary_category="360 Videos" if is_360 else "Videos",
+            shoot_dt=shoot_dt,
+            date_source=date_source,
+        )
 
     # 2. Photos
     for photo in all_photos:
@@ -1307,15 +1685,122 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         day_dir = f"{shoot_dt.day:02d}"
         file_type_dir = photo.suffix.lstrip(".").upper()
         dest_dir = photo_root / month_dir / day_dir / file_type_dir
-        transfer_bundle(photo, sidecars, dest_dir, shoot_dt, date_source)
+        add_planned_bundle(
+            photo,
+            sidecars,
+            dest_dir,
+            primary_category="Photos",
+            shoot_dt=shoot_dt,
+            date_source=date_source,
+        )
 
+    # Compute upfront counts by category & extension
+    planned_by_cat: Dict[str, Counter] = {}
+    for item in plan:
+        planned_by_cat.setdefault(item.category, Counter())[item.ext] += 1
+
+    total_files = len(plan)
+    total_bytes = sum(item.size for item in plan)
+    op_verb = "MOVE" if args.move else "COPY"
+
+    # Header & upfront breakdown
+    mode_tag = f" {theme.yellow('[DRY RUN]')}" if args.dry_run else ""
+    print(f"{theme.bold_cyan('shootkit · import_media')}{mode_tag}")
+    print(f"{theme.dim('Project:')} {project_dir}\n")
+    print_type_counts(theme, planned_by_cat, "Found", total_files, total_bytes)
+    print()
+
+    copied_count = 0
+    skipped_count = 0
+    renamed_count = 0
+    copied_by_cat: Counter = Counter()
+    skipped_by_cat: Counter = Counter()
+
+    start_time = time.monotonic()
+
+    try:
+        with TransferUI(
+            theme=theme,
+            total_files=total_files,
+            total_bytes=total_bytes,
+            live=use_live_ui,
+            op_verb=op_verb,
+        ) as ui:
+            for item in plan:
+                dest_path, action = resolve_destination_path(item.src, item.dest_dir)
+                rel_dest = dest_path.relative_to(project_dir)
+
+                if action == "skip":
+                    skipped_count += 1
+                    skipped_by_cat[item.category] += 1
+                    ui.completed_files += 1
+                    ui.advance_bytes(item.size, transferred=False)
+                    ui.add_completed("skip", item.src.name, rel_dest, "(already exists)")
+                    continue
+
+                extra_parts: List[str] = []
+                if args.verbose and item.is_primary:
+                    extra_parts.append(f"[{item.shoot_dt.strftime('%Y-%m-%d')} via {item.date_source}]")
+                if action == "rename":
+                    extra_parts.append("(renamed)")
+                    renamed_count += 1
+                extra_str = " ".join(extra_parts)
+
+                if args.dry_run:
+                    copied_count += 1
+                    copied_by_cat[item.category] += 1
+                    ui.completed_files += 1
+                    ui.advance_bytes(item.size, transferred=True)
+                    ui.add_completed(action, item.src.name, rel_dest, extra_str)
+                    continue
+
+                item.dest_dir.mkdir(parents=True, exist_ok=True)
+                file_done = 0
+                ui.set_active(item.src.name, rel_dest, 0, item.size)
+                ui.render(force=True)
+
+                def on_chunk(nbytes: int) -> None:
+                    nonlocal file_done
+                    file_done += nbytes
+                    ui.advance_bytes(nbytes, transferred=True)
+                    ui.set_active(item.src.name, rel_dest, file_done, item.size)
+                    ui.render()
+
+                if args.move:
+                    move_file_with_progress(item.src, dest_path, item.size, on_chunk)
+                else:
+                    copy_file_with_progress(item.src, dest_path, on_chunk)
+
+                copied_count += 1
+                copied_by_cat[item.category] += 1
+                ui.completed_files += 1
+                ui.add_completed(action, item.src.name, rel_dest, extra_str)
+    except KeyboardInterrupt:
+        print(f"\n{theme.red('Cancelled by user.')}", file=sys.stderr)
+        return 130
+
+    elapsed = time.monotonic() - start_time
     verb_past = "moved" if args.move else "copied"
     prefix = "[DRY RUN] Would have " if args.dry_run else ""
-    summary = f"\nDone. {prefix}{verb_past} {copied_count} file(s), skipped {skipped_count} duplicate(s)"
+
+    print()
+    summary_parts = [f"{prefix}{verb_past} {copied_count}", f"skipped {skipped_count}"]
     if renamed_count:
-        summary += f", renamed {renamed_count} colliding file(s)"
-    summary += f" across {len(all_videos)} video(s) and {len(all_photos)} photo(s)."
-    print(summary)
+        summary_parts.append(f"renamed {renamed_count}")
+    if not args.dry_run:
+        summary_parts.append(f"in {format_duration(elapsed)}")
+
+    print(f"{theme.bold_green('Summary')} {theme.dim('(' + ' · '.join(summary_parts) + ')')}")
+    for cat in CATEGORY_ORDER:
+        ext_counts = planned_by_cat.get(cat)
+        if not ext_counts:
+            continue
+        ext_summary = ", ".join(f"{ext}: {cnt}" for ext, cnt in sorted(ext_counts.items()))
+        c_cnt = copied_by_cat.get(cat, 0)
+        s_cnt = skipped_by_cat.get(cat, 0)
+        status_bits = f"{c_cnt} {verb_past}" + (f", {s_cnt} skipped" if s_cnt else "")
+        print(f"  {cat:<11} {status_bits:<22} {theme.dim(f'({ext_summary})')}")
+
     return 0
 
 

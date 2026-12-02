@@ -61,6 +61,7 @@ Example output:
 ./import_media.py --date-priority filename /path/src   # Choices: auto (default), filename, metadata, earliest
 ./import_media.py --move /path/src                     # Move instead of copy
 ./import_media.py --no-recursive /path/src             # Only search the top-level folder
+./import_media.py --plain /path/src                    # Plain output without live progress UI
 ./import_media.py -p /path/to/project /path/src        # Target a specific project directory
 ```
 
