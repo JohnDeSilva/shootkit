@@ -1075,12 +1075,14 @@ def discover_media(
     recursive: bool,
     include_videos: bool,
     include_photos: bool,
+    on_progress: Optional[Callable[[int, int, int, str], None]] = None,
 ) -> Tuple[List[Path], List[Path]]:
     """Find video and photo files under source_dir while skipping hidden files and exclude_dirs."""
     videos: List[Path] = []
     photos: List[Path] = []
     source_resolved = source_dir.resolve()
     excluded_resolved = [d.resolve() for d in exclude_dirs]
+    dirs_scanned = 0
 
     def classify_file(fpath: Path) -> None:
         ext = fpath.suffix.lower()
@@ -1090,13 +1092,28 @@ def discover_media(
             photos.append(fpath)
 
     if not recursive:
-        for entry in sorted(source_resolved.iterdir(), key=lambda p: p.name.lower()):
+        dirs_scanned = 1
+        if on_progress:
+            on_progress(dirs_scanned, len(videos), len(photos), source_resolved.name)
+        for idx, entry in enumerate(sorted(source_resolved.iterdir(), key=lambda p: p.name.lower()), 1):
             if entry.is_file() and not entry.name.startswith("."):
                 classify_file(entry)
+            if on_progress and idx % 25 == 0:
+                on_progress(dirs_scanned, len(videos), len(photos), source_resolved.name)
         return videos, photos
 
     for root, dirs, files in os.walk(source_resolved, followlinks=False):
         root_path = Path(root)
+        dirs_scanned += 1
+        try:
+            rel_dir = str(root_path.relative_to(source_resolved))
+            display_dir = source_resolved.name if rel_dir == "." else rel_dir
+        except ValueError:
+            display_dir = root_path.name
+
+        if on_progress:
+            on_progress(dirs_scanned, len(videos), len(photos), display_dir)
+
         kept_dirs: List[str] = []
         for d in sorted(dirs):
             if d.startswith("."):
@@ -1107,10 +1124,12 @@ def discover_media(
             kept_dirs.append(d)
         dirs[:] = kept_dirs
 
-        for fname in sorted(files):
+        for idx, fname in enumerate(sorted(files), 1):
             if fname.startswith("."):
                 continue
             classify_file(root_path / fname)
+            if on_progress and idx % 25 == 0:
+                on_progress(dirs_scanned, len(videos), len(photos), display_dir)
 
     return videos, photos
 
@@ -1376,6 +1395,44 @@ def print_type_counts(
         print(f"  {label} {count_str}  {detail}")
 
 
+class StatusSpinner:
+    """Single-line animated spinner for filesystem crawling and metadata reading."""
+
+    def __init__(self, theme: Theme, enabled: bool) -> None:
+        self.theme = theme
+        self.enabled = enabled
+        self.idx = 0
+        self.last_draw = 0.0
+        self.active = False
+
+    def __enter__(self) -> "StatusSpinner":
+        if self.enabled:
+            sys.stdout.write("\x1b[?25l")
+            sys.stdout.flush()
+            self.active = True
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if self.enabled and self.active:
+            sys.stdout.write("\r\x1b[2K\x1b[?25h")
+            sys.stdout.flush()
+            self.active = False
+
+    def update(self, message: str, force: bool = False) -> None:
+        if not self.enabled:
+            return
+        now = time.monotonic()
+        if not force and (now - self.last_draw) < 0.06:
+            return
+        self.last_draw = now
+        frame = self.theme.bold_cyan(SPINNER_FRAMES[self.idx % len(SPINNER_FRAMES)])
+        self.idx += 1
+        cols = max(40, shutil.get_terminal_size(fallback=(100, 24)).columns)
+        line = truncate_ansi(f"{frame} {message}", cols - 1)
+        sys.stdout.write(f"\r\x1b[2K{line}")
+        sys.stdout.flush()
+
+
 class TransferUI:
     """Live terminal dashboard with a scrolling file feed and byte/file progress bar."""
 
@@ -1476,19 +1533,18 @@ class TransferUI:
             ratio = min(1.0, self.completed_files / self.total_files)
 
         elapsed = max(0.001, time.monotonic() - self.start_time)
-        speed = self.transferred_bytes / elapsed if self.transferred_bytes > 0 else 0.0
-        remaining_bytes = max(0, self.total_bytes - self.completed_bytes)
 
         pct_text = f"{ratio * 100:5.1f}%"
         files_text = f"{self.completed_files}/{self.total_files} files"
         bytes_text = f"{format_bytes(self.completed_bytes)}/{format_bytes(self.total_bytes)}"
 
         parts = [self.theme.bold(pct_text), files_text, bytes_text]
-        if speed > 0 and ratio < 1.0:
-            parts.append(f"{format_bytes(speed)}/s")
-            eta = remaining_bytes / speed
-            parts.append(f"ETA {format_duration(eta)}")
-        elif ratio >= 1.0:
+        if ratio < 1.0:
+            if elapsed >= 1.0 and self.transferred_bytes > 0:
+                speed = self.transferred_bytes / elapsed
+                parts.append(f"{format_bytes(speed)}/s")
+            parts.append(format_duration(elapsed))
+        else:
             parts.append(self.theme.bold_green(f"Done in {format_duration(elapsed)}"))
 
         stats = " " + self.theme.dim(" · ").join(parts)
@@ -1574,52 +1630,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     is_tty = sys.stdout.isatty()
     use_color = is_tty and not args.plain and ("NO_COLOR" not in os.environ)
+    use_spinner = is_tty and not args.plain
     use_live_ui = is_tty and not args.plain and not args.dry_run
     theme = Theme(enabled=use_color)
 
     include_videos = not args.photos_only
     include_photos = not args.videos_only
 
-    if use_live_ui:
-        sys.stdout.write(theme.dim("Scanning source folders…"))
-        sys.stdout.flush()
-
     all_videos: List[Path] = []
     all_photos: List[Path] = []
-    for src in valid_sources:
-        vids, phs = discover_media(
-            src,
-            exclude_dirs=[video_root, photo_root, video_360_root],
-            recursive=not args.no_recursive,
-            include_videos=include_videos,
-            include_photos=include_photos,
-        )
-        all_videos.extend(vids)
-        all_photos.extend(phs)
-
-    if use_live_ui:
-        sys.stdout.write("\r\x1b[2K")
-        sys.stdout.flush()
-
-    if not all_videos and not all_photos:
-        print("No media files found.")
-        return 0
-
-    # Group sibling photo stems by directory so Live Photo .aae/.xmp sidecars stay with the photo
-    photo_stems_by_dir: Dict[Path, Set[str]] = {}
-    for ph in all_photos:
-        photo_stems_by_dir.setdefault(ph.parent, set()).add(ph.stem.lower())
-
-    # Process RAW photos before non-RAW in each directory so bare-stem .xmp sidecars pair with RAW first
-    all_photos.sort(
-        key=lambda p: (
-            str(p.parent).lower(),
-            0 if p.suffix.lower() in RAW_PHOTO_EXTENSIONS else 1,
-            p.name.lower(),
-        )
-    )
-
-    # Plan all transfers upfront so we have exact totals, byte size, and counts by type
     plan: List[PlannedTransfer] = []
     seen_files: Set[Path] = set()
 
@@ -1650,49 +1669,121 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
             )
 
-    # 1. Videos (regular + Insta360)
-    for video in all_videos:
-        if video in seen_files:
-            continue
-        seen_files.add(video)
+    try:
+        with StatusSpinner(theme=theme, enabled=use_spinner) as spinner:
+            total_dirs = 0
+            spinner.update(theme.bold("Scanning folders…"), force=True)
 
-        sibling_photo_stems = photo_stems_by_dir.get(video.parent, set())
-        sidecars = [s for s in find_video_sidecars(video, sibling_photo_stems) if s not in seen_files]
-        shoot_dt, date_source = get_video_shoot_date(video, sidecars, date_priority=args.date_priority)
-        month_dir = f"{shoot_dt.month:02d}"
-        day_dir = f"{shoot_dt.day:02d}"
-        is_360 = is_insta360_video(video, sidecars)
-        target_root = video_360_root if is_360 else video_root
-        dest_dir = target_root / month_dir / day_dir
-        add_planned_bundle(
-            video,
-            sidecars,
-            dest_dir,
-            primary_category="360 Videos" if is_360 else "Videos",
-            shoot_dt=shoot_dt,
-            date_source=date_source,
-        )
+            for src in valid_sources:
+                base_dirs = total_dirs
+                base_vids = len(all_videos)
+                base_phs = len(all_photos)
 
-    # 2. Photos
-    for photo in all_photos:
-        if photo in seen_files:
-            continue
-        seen_files.add(photo)
+                def on_crawl(dirs_n: int, vids_n: int, phs_n: int, current_dir: str) -> None:
+                    nonlocal total_dirs
+                    total_dirs = base_dirs + dirs_n
+                    v_tot = base_vids + vids_n
+                    p_tot = base_phs + phs_n
+                    stats = f"{total_dirs} dir{'s' if total_dirs != 1 else ''}"
+                    if include_videos:
+                        stats += f" · {v_tot} video{'s' if v_tot != 1 else ''}"
+                    if include_photos:
+                        stats += f" · {p_tot} photo{'s' if p_tot != 1 else ''}"
+                    spinner.update(
+                        f"{theme.bold('Scanning…')} {stats} {theme.dim('· ' + current_dir)}"
+                    )
 
-        sidecars = [s for s in find_photo_sidecars(photo) if s not in seen_files]
-        shoot_dt, date_source = get_photo_shoot_date(photo, sidecars, date_priority=args.date_priority)
-        month_dir = f"{shoot_dt.month:02d}"
-        day_dir = f"{shoot_dt.day:02d}"
-        file_type_dir = photo.suffix.lstrip(".").upper()
-        dest_dir = photo_root / month_dir / day_dir / file_type_dir
-        add_planned_bundle(
-            photo,
-            sidecars,
-            dest_dir,
-            primary_category="Photos",
-            shoot_dt=shoot_dt,
-            date_source=date_source,
-        )
+                vids, phs = discover_media(
+                    src,
+                    exclude_dirs=[video_root, photo_root, video_360_root],
+                    recursive=not args.no_recursive,
+                    include_videos=include_videos,
+                    include_photos=include_photos,
+                    on_progress=on_crawl if use_spinner else None,
+                )
+                all_videos.extend(vids)
+                all_photos.extend(phs)
+
+            if not all_videos and not all_photos:
+                pass
+            else:
+                # Group sibling photo stems by directory so Live Photo .aae/.xmp sidecars stay with the photo
+                photo_stems_by_dir: Dict[Path, Set[str]] = {}
+                for ph in all_photos:
+                    photo_stems_by_dir.setdefault(ph.parent, set()).add(ph.stem.lower())
+
+                # Process RAW photos before non-RAW in each directory so bare-stem .xmp sidecars pair with RAW first
+                all_photos.sort(
+                    key=lambda p: (
+                        str(p.parent).lower(),
+                        0 if p.suffix.lower() in RAW_PHOTO_EXTENSIONS else 1,
+                        p.name.lower(),
+                    )
+                )
+
+                total_primary = len(all_videos) + len(all_photos)
+                processed_primary = 0
+
+                # 1. Videos (regular + Insta360)
+                for video in all_videos:
+                    processed_primary += 1
+                    spinner.update(
+                        f"{theme.bold('Reading metadata…')} {processed_primary}/{total_primary} "
+                        f"{theme.dim('· ' + video.name)}"
+                    )
+                    if video in seen_files:
+                        continue
+                    seen_files.add(video)
+
+                    sibling_photo_stems = photo_stems_by_dir.get(video.parent, set())
+                    sidecars = [s for s in find_video_sidecars(video, sibling_photo_stems) if s not in seen_files]
+                    shoot_dt, date_source = get_video_shoot_date(video, sidecars, date_priority=args.date_priority)
+                    month_dir = f"{shoot_dt.month:02d}"
+                    day_dir = f"{shoot_dt.day:02d}"
+                    is_360 = is_insta360_video(video, sidecars)
+                    target_root = video_360_root if is_360 else video_root
+                    dest_dir = target_root / month_dir / day_dir
+                    add_planned_bundle(
+                        video,
+                        sidecars,
+                        dest_dir,
+                        primary_category="360 Videos" if is_360 else "Videos",
+                        shoot_dt=shoot_dt,
+                        date_source=date_source,
+                    )
+
+                # 2. Photos
+                for photo in all_photos:
+                    processed_primary += 1
+                    spinner.update(
+                        f"{theme.bold('Reading metadata…')} {processed_primary}/{total_primary} "
+                        f"{theme.dim('· ' + photo.name)}"
+                    )
+                    if photo in seen_files:
+                        continue
+                    seen_files.add(photo)
+
+                    sidecars = [s for s in find_photo_sidecars(photo) if s not in seen_files]
+                    shoot_dt, date_source = get_photo_shoot_date(photo, sidecars, date_priority=args.date_priority)
+                    month_dir = f"{shoot_dt.month:02d}"
+                    day_dir = f"{shoot_dt.day:02d}"
+                    file_type_dir = photo.suffix.lstrip(".").upper()
+                    dest_dir = photo_root / month_dir / day_dir / file_type_dir
+                    add_planned_bundle(
+                        photo,
+                        sidecars,
+                        dest_dir,
+                        primary_category="Photos",
+                        shoot_dt=shoot_dt,
+                        date_source=date_source,
+                    )
+    except KeyboardInterrupt:
+        print(f"\n{theme.red('Cancelled by user.')}", file=sys.stderr)
+        return 130
+
+    if not all_videos and not all_photos:
+        print("No media files found.")
+        return 0
 
     # Compute upfront counts by category & extension
     planned_by_cat: Dict[str, Counter] = {}
