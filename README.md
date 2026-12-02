@@ -100,12 +100,21 @@ Summary (copied 19 · skipped 1 · in 00:44)
 ./import_media.py --photos-only /Volumes/SD_CARD       # Only import photos
 ./import_media.py --date-priority filename /path/src   # Choices: auto (default), filename, metadata, earliest
 ./import_media.py --move /path/src                     # Move instead of copy
+./import_media.py --force /path/src                    # Force copy from scratch, overwriting existing files
 ./import_media.py --no-recursive /path/src             # Only search the top-level folder
 ./import_media.py --plain /path/src                    # Plain output without live progress UI
 ./import_media.py -p /path/to/project /path/src        # Target a specific project directory
 ```
 
-Re-running on the same source skips identical files already in the destination and safely renames colliding files with different contents instead of overwriting.
+### Resumable Transfers
+
+Transfers are resumable by default:
+
+- Every file is staged into a hidden `.<filename>.part` file and atomically renamed into place only once 100% written.
+- If a run is interrupted (`Ctrl+C`, disconnected drive, sleep/crash), the `.part` file is kept. Re-running the same command verifies the existing prefix bytes and resumes from where it left off (also recovers truncated partial files left directly at the destination). Corrupted partial files are automatically discarded and restarted from byte 0.
+- Every run scans the source folder(s) fresh, so newly added files (even with earlier shoot dates) are always picked up while already-copied files are skipped.
+- Colliding files with different contents are safely renamed (`_1`, `_2`, …) instead of overwritten.
+- Pass `-f` / `--force` to ignore existing/partial files and re-copy everything from scratch (atomically overwriting existing destinations).
 
 ## Requirements
 

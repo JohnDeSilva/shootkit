@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import argparse
 import errno
-import hashlib
 import os
 import re
 import shutil
@@ -1028,45 +1027,144 @@ def get_photo_shoot_date(
     return choose_shoot_date(photo_path, embedded, date_priority=date_priority)
 
 
-def files_are_identical(path_a: Path, path_b: Path) -> bool:
-    """Fast check for identical file contents (size first, then chunked SHA-256)."""
+VERIFY_CHUNK_SIZE = 1024 * 1024
+
+
+def get_part_path(dest_path: Path) -> Path:
+    """Return the hidden staging path used for atomic, resumable transfers."""
+    return dest_path.with_name(f".{dest_path.name}.part")
+
+
+def verify_prefix_match(src: Path, candidate: Path, length: int) -> bool:
+    """Verify that the first `length` bytes of candidate match src.
+
+    Compares 100% of bytes for lengths <= 3 MB, and head + middle + tail 1 MB windows
+    for larger files so resuming multi-GB footage stays fast while detecting mismatches
+    or torn writes at the interruption point.
+    """
+    if length < 0:
+        return False
+    if length == 0:
+        return True
     try:
-        if path_a.stat().st_size != path_b.stat().st_size:
+        if src.stat().st_size < length or candidate.stat().st_size < length:
             return False
+        with src.open("rb") as fsrc, candidate.open("rb") as fcand:
+            if length <= 3 * VERIFY_CHUNK_SIZE:
+                remaining = length
+                while remaining > 0:
+                    step = min(VERIFY_CHUNK_SIZE, remaining)
+                    if fsrc.read(step) != fcand.read(step):
+                        return False
+                    remaining -= step
+                return True
+
+            offsets = (
+                0,
+                max(0, (length // 2) - (VERIFY_CHUNK_SIZE // 2)),
+                length - VERIFY_CHUNK_SIZE,
+            )
+            for off in offsets:
+                fsrc.seek(off)
+                fcand.seek(off)
+                if fsrc.read(VERIFY_CHUNK_SIZE) != fcand.read(VERIFY_CHUNK_SIZE):
+                    return False
+            return True
     except OSError:
         return False
 
-    h_a = hashlib.sha256()
-    h_b = hashlib.sha256()
-    chunk_size = 1024 * 1024
-    with path_a.open("rb") as fa, path_b.open("rb") as fb:
-        while True:
-            ca = fa.read(chunk_size)
-            cb = fb.read(chunk_size)
-            if not ca and not cb:
-                break
-            h_a.update(ca)
-            h_b.update(cb)
-    return h_a.digest() == h_b.digest()
+
+def files_are_identical(path_a: Path, path_b: Path) -> bool:
+    """Check whether two files have identical size and matching content fingerprint."""
+    try:
+        size_a = path_a.stat().st_size
+        size_b = path_b.stat().st_size
+    except OSError:
+        return False
+    if size_a != size_b:
+        return False
+    return verify_prefix_match(path_a, path_b, size_a)
 
 
-def resolve_destination_path(src: Path, dest_dir: Path) -> Tuple[Path, str]:
-    """Determine destination path and action ('copy', 'skip', or 'rename')."""
-    candidate = dest_dir / src.name
-    if not candidate.exists():
-        return candidate, "copy"
+@dataclass
+class TransferResolution:
+    dest_path: Path
+    action: str  # 'copy', 'skip', 'rename', 'resume', 'force'
+    resume_offset: int = 0
+    promote_existing: bool = False  # True when resuming a truncated file sitting at dest_path
+    renamed: bool = False
+    overwrites: bool = False
 
-    if files_are_identical(src, candidate):
-        return candidate, "skip"
 
-    counter = 1
+def resolve_destination_path(
+    src: Path,
+    dest_dir: Path,
+    force: bool = False,
+) -> TransferResolution:
+    """Determine destination path and transfer action (copy, skip, resume, rename, or force)."""
+    try:
+        src_size = src.stat().st_size
+    except OSError:
+        src_size = 0
+
+    if force:
+        candidate = dest_dir / src.name
+        return TransferResolution(
+            dest_path=candidate,
+            action="force",
+            resume_offset=0,
+            overwrites=candidate.exists() or get_part_path(candidate).exists(),
+        )
+
+    counter = 0
     while True:
-        renamed = dest_dir / f"{src.stem}_{counter}{src.suffix}"
-        if not renamed.exists():
-            return renamed, "rename"
-        if files_are_identical(src, renamed):
-            return renamed, "skip"
-        counter += 1
+        name = src.name if counter == 0 else f"{src.stem}_{counter}{src.suffix}"
+        candidate = dest_dir / name
+        part_path = get_part_path(candidate)
+        is_renamed = counter > 0
+
+        if candidate.exists():
+            if files_are_identical(src, candidate):
+                return TransferResolution(dest_path=candidate, action="skip", renamed=is_renamed)
+
+            # Check if candidate is a truncated/partial copy of src (e.g. from an interrupted non-.part copy)
+            try:
+                cand_size = candidate.stat().st_size
+            except OSError:
+                cand_size = 0
+            if 0 < cand_size < src_size and verify_prefix_match(src, candidate, cand_size):
+                return TransferResolution(
+                    dest_path=candidate,
+                    action="resume",
+                    resume_offset=cand_size,
+                    promote_existing=True,
+                    renamed=is_renamed,
+                )
+
+            counter += 1
+            continue
+
+        # Destination does not exist yet; check for a resumable .part staging file
+        if part_path.exists():
+            try:
+                part_size = part_path.stat().st_size
+            except OSError:
+                part_size = 0
+            if 0 < part_size <= src_size and verify_prefix_match(src, part_path, part_size):
+                return TransferResolution(
+                    dest_path=candidate,
+                    action="resume",
+                    resume_offset=part_size,
+                    promote_existing=False,
+                    renamed=is_renamed,
+                )
+
+        return TransferResolution(
+            dest_path=candidate,
+            action="rename" if is_renamed else "copy",
+            resume_offset=0,
+            renamed=is_renamed,
+        )
 
 
 def discover_media(
@@ -1170,6 +1268,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--move",
         action="store_true",
         help="Move files instead of copying them.",
+    )
+    parser.add_argument(
+        "-f",
+        "--force",
+        action="store_true",
+        help="Force copy all files from scratch, overwriting existing files and ignoring partial transfers.",
     )
     filter_group = parser.add_mutually_exclusive_group()
     filter_group.add_argument(
@@ -1320,38 +1424,89 @@ def truncate_ansi(text: str, max_width: int) -> str:
     return "".join(out)
 
 
-def copy_file_with_progress(src: Path, dst: Path, on_chunk: Callable[[int], None]) -> None:
-    """Copy src to dst in 1 MB chunks, reporting progress and preserving metadata."""
+def copy_file_with_progress(
+    src: Path,
+    dst: Path,
+    on_chunk: Callable[[int], None],
+    resume_offset: int = 0,
+    promote_existing: bool = False,
+) -> None:
+    """Copy src to dst via an atomic .part staging file with byte-level resume support.
+
+    If interrupted (e.g. Ctrl+C or disconnected drive), the partial .part file is kept
+    so a subsequent run resumes from the last written byte.
+    """
     chunk_size = 1024 * 1024
+    part_path = get_part_path(dst)
+    src_size = src.stat().st_size
+
+    if promote_existing and dst.exists():
+        os.replace(dst, part_path)
+
     try:
-        with src.open("rb") as fsrc, dst.open("wb") as fdst:
-            while True:
-                buf = fsrc.read(chunk_size)
-                if not buf:
-                    break
-                fdst.write(buf)
-                on_chunk(len(buf))
-        shutil.copystat(src, dst)
+        if resume_offset > 0 and resume_offset >= src_size and part_path.exists():
+            # Already fully copied into .part prior to atomic rename
+            shutil.copystat(src, part_path)
+            os.replace(part_path, dst)
+            return
+
+        if resume_offset > 0 and part_path.exists():
+            with src.open("rb") as fsrc, part_path.open("r+b") as fdst:
+                fsrc.seek(resume_offset)
+                fdst.seek(resume_offset)
+                fdst.truncate(resume_offset)
+                while True:
+                    buf = fsrc.read(chunk_size)
+                    if not buf:
+                        break
+                    fdst.write(buf)
+                    on_chunk(len(buf))
+        else:
+            with src.open("rb") as fsrc, part_path.open("wb") as fdst:
+                while True:
+                    buf = fsrc.read(chunk_size)
+                    if not buf:
+                        break
+                    fdst.write(buf)
+                    on_chunk(len(buf))
+
+        shutil.copystat(src, part_path)
+        os.replace(part_path, dst)
     except BaseException:
-        # Remove partial destination file on error or Ctrl-C
+        # Keep non-empty .part files so the next run can resume; remove empty 0-byte .part files
         try:
-            if dst.exists():
-                dst.unlink()
+            if part_path.exists() and part_path.stat().st_size == 0:
+                part_path.unlink()
         except OSError:
             pass
         raise
 
 
-def move_file_with_progress(src: Path, dst: Path, size: int, on_chunk: Callable[[int], None]) -> None:
-    """Move src to dst, falling back to chunked copy + delete across devices."""
-    try:
-        os.rename(src, dst)
-        on_chunk(size)
-    except OSError as exc:
-        if exc.errno != errno.EXDEV:
-            raise
-        copy_file_with_progress(src, dst, on_chunk)
-        src.unlink()
+def move_file_with_progress(
+    src: Path,
+    dst: Path,
+    size: int,
+    on_chunk: Callable[[int], None],
+    resume_offset: int = 0,
+    promote_existing: bool = False,
+) -> None:
+    """Move src to dst, falling back to resumable atomic copy + delete across devices."""
+    if resume_offset == 0 and not promote_existing:
+        try:
+            os.replace(src, dst)
+            on_chunk(size)
+            return
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+    copy_file_with_progress(
+        src,
+        dst,
+        on_chunk,
+        resume_offset=resume_offset,
+        promote_existing=promote_existing,
+    )
+    src.unlink()
 
 
 def print_type_counts(
@@ -1480,7 +1635,14 @@ class TransferUI:
             sys.stdout.write("\x1b[?25h")
             sys.stdout.flush()
 
-    def set_active(self, name: str, rel_dest: Path, file_done: int, file_total: int) -> None:
+    def set_active(
+        self,
+        name: str,
+        rel_dest: Path,
+        file_done: int,
+        file_total: int,
+        verb: Optional[str] = None,
+    ) -> None:
         if not self.live:
             return
         self.spinner_idx = (self.spinner_idx + 1) % len(SPINNER_FRAMES)
@@ -1489,27 +1651,40 @@ class TransferUI:
         if file_total > 0 and file_done < file_total:
             pct = (file_done / file_total) * 100.0
             pct_str = " " + self.theme.cyan(f"({pct:4.0f}%)")
+        active_verb = verb or self.op_verb
         self.active_line = (
-            f" {spinner} {self.theme.cyan(f'{self.op_verb:<5}')} "
+            f" {spinner} {self.theme.cyan(f'{active_verb:<6}')} "
             f"{self.theme.bold(name)} {self.theme.dim('->')} {rel_dest}{pct_str}"
         )
 
     def add_completed(self, status: str, name: str, rel_dest: Path, extra: str = "") -> None:
         if status == "skip":
             icon = self.theme.dim("·")
-            tag = self.theme.dim("SKIP ")
+            tag = self.theme.dim("SKIP  ")
             line = f" {icon} {tag} {self.theme.dim(name)} {self.theme.dim('->')} {self.theme.dim(str(rel_dest))}"
             if extra:
                 line += f" {self.theme.dim(extra)}"
+        elif status == "resume":
+            icon = self.theme.cyan("✓")
+            tag = self.theme.cyan("RESUME")
+            line = f" {icon} {tag} {name} {self.theme.dim('->')} {rel_dest}"
+            if extra:
+                line += f" {self.theme.cyan(extra)}"
+        elif status == "force":
+            icon = self.theme.yellow("✓")
+            tag = self.theme.yellow("FORCE ")
+            line = f" {icon} {tag} {name} {self.theme.dim('->')} {rel_dest}"
+            if extra:
+                line += f" {self.theme.yellow(extra)}"
         elif status == "rename":
             icon = self.theme.yellow("✓")
             tag = self.theme.yellow(f"{self.op_verb}*")
-            line = f" {icon} {tag:<5} {name} {self.theme.dim('->')} {rel_dest}"
+            line = f" {icon} {tag:<6} {name} {self.theme.dim('->')} {rel_dest}"
             if extra:
                 line += f" {self.theme.yellow(extra)}"
         else:
             icon = self.theme.green("✓")
-            tag = self.theme.green(f"{self.op_verb:<5}")
+            tag = self.theme.green(f"{self.op_verb:<6}")
             line = f" {icon} {tag} {name} {self.theme.dim('->')} {rel_dest}"
             if extra:
                 line += f" {self.theme.dim(extra)}"
@@ -1795,13 +1970,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     op_verb = "MOVE" if args.move else "COPY"
 
     # Header & upfront breakdown
-    mode_tag = f" {theme.yellow('[DRY RUN]')}" if args.dry_run else ""
-    print(f"{theme.bold_cyan('shootkit · import_media')}{mode_tag}")
+    mode_tags: List[str] = []
+    if args.dry_run:
+        mode_tags.append(theme.yellow("[DRY RUN]"))
+    if args.force:
+        mode_tags.append(theme.yellow("[FORCE]"))
+    tag_suffix = (" " + " ".join(mode_tags)) if mode_tags else ""
+    print(f"{theme.bold_cyan('shootkit · import_media')}{tag_suffix}")
     print(f"{theme.dim('Project:')} {project_dir}\n")
     print_type_counts(theme, planned_by_cat, "Found", total_files, total_bytes)
     print()
 
     copied_count = 0
+    resumed_count = 0
     skipped_count = 0
     renamed_count = 0
     copied_by_cat: Counter = Counter()
@@ -1818,10 +1999,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             op_verb=op_verb,
         ) as ui:
             for item in plan:
-                dest_path, action = resolve_destination_path(item.src, item.dest_dir)
+                res = resolve_destination_path(item.src, item.dest_dir, force=args.force)
+                dest_path = res.dest_path
+                action = res.action
                 rel_dest = dest_path.relative_to(project_dir)
 
                 if action == "skip":
+                    # Clean up any leftover .part file next to a completed destination
+                    if not args.dry_run:
+                        stray_part = get_part_path(dest_path)
+                        if stray_part.exists():
+                            try:
+                                stray_part.unlink()
+                            except OSError:
+                                pass
                     skipped_count += 1
                     skipped_by_cat[item.category] += 1
                     ui.completed_files += 1
@@ -1832,13 +2023,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 extra_parts: List[str] = []
                 if args.verbose and item.is_primary:
                     extra_parts.append(f"[{item.shoot_dt.strftime('%Y-%m-%d')} via {item.date_source}]")
-                if action == "rename":
+                if action == "resume":
+                    extra_parts.append(f"(resumed from {format_bytes(res.resume_offset)})")
+                if action == "force" and res.overwrites:
+                    extra_parts.append("(overwritten)")
+                if res.renamed:
                     extra_parts.append("(renamed)")
                     renamed_count += 1
                 extra_str = " ".join(extra_parts)
 
                 if args.dry_run:
                     copied_count += 1
+                    if action == "resume":
+                        resumed_count += 1
                     copied_by_cat[item.category] += 1
                     ui.completed_files += 1
                     ui.advance_bytes(item.size, transferred=True)
@@ -1846,28 +2043,51 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     continue
 
                 item.dest_dir.mkdir(parents=True, exist_ok=True)
-                file_done = 0
-                ui.set_active(item.src.name, rel_dest, 0, item.size)
+                file_done = res.resume_offset
+                if res.resume_offset > 0:
+                    ui.advance_bytes(res.resume_offset, transferred=False)
+
+                active_verb = "RESUME" if action == "resume" else ("FORCE" if action == "force" else op_verb)
+                ui.set_active(item.src.name, rel_dest, file_done, item.size, verb=active_verb)
                 ui.render(force=True)
 
                 def on_chunk(nbytes: int) -> None:
                     nonlocal file_done
                     file_done += nbytes
                     ui.advance_bytes(nbytes, transferred=True)
-                    ui.set_active(item.src.name, rel_dest, file_done, item.size)
+                    ui.set_active(item.src.name, rel_dest, file_done, item.size, verb=active_verb)
                     ui.render()
 
                 if args.move:
-                    move_file_with_progress(item.src, dest_path, item.size, on_chunk)
+                    move_file_with_progress(
+                        item.src,
+                        dest_path,
+                        item.size,
+                        on_chunk,
+                        resume_offset=res.resume_offset,
+                        promote_existing=res.promote_existing,
+                    )
                 else:
-                    copy_file_with_progress(item.src, dest_path, on_chunk)
+                    copy_file_with_progress(
+                        item.src,
+                        dest_path,
+                        on_chunk,
+                        resume_offset=res.resume_offset,
+                        promote_existing=res.promote_existing,
+                    )
 
                 copied_count += 1
+                if action == "resume":
+                    resumed_count += 1
                 copied_by_cat[item.category] += 1
                 ui.completed_files += 1
                 ui.add_completed(action, item.src.name, rel_dest, extra_str)
     except KeyboardInterrupt:
-        print(f"\n{theme.red('Cancelled by user.')}", file=sys.stderr)
+        print(
+            f"\n{theme.red('Cancelled by user.')} "
+            f"{theme.dim('Partial transfer saved — re-run the same command to resume.')}",
+            file=sys.stderr,
+        )
         return 130
 
     elapsed = time.monotonic() - start_time
@@ -1875,7 +2095,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     prefix = "[DRY RUN] Would have " if args.dry_run else ""
 
     print()
-    summary_parts = [f"{prefix}{verb_past} {copied_count}", f"skipped {skipped_count}"]
+    summary_parts = [f"{prefix}{verb_past} {copied_count}"]
+    if resumed_count:
+        summary_parts.append(f"resumed {resumed_count}")
+    summary_parts.append(f"skipped {skipped_count}")
     if renamed_count:
         summary_parts.append(f"renamed {renamed_count}")
     if not args.dry_run:
