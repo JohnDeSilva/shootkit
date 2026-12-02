@@ -152,4 +152,24 @@ Transfers are resumable by default:
 
 ## Requirements
 
-- Python 3.9+ (uses only the standard library; automatically uses `exiftool`, `ffprobe`, or macOS `sips`/`mdls` if available)
+- **Runtime**: Python 3.9+ (standard library only; automatically uses `exiftool`, `ffprobe`, or macOS `sips`/`mdls` if available)
+
+## Development
+
+Development tooling, linting, typechecking, and tests live in `dev/` and are managed with [`uv`](https://docs.astral.sh/uv/) and `make`.
+
+### Development Requirements
+
+- [`uv`](https://docs.astral.sh/uv/) (automatically provisions Python and installs `ruff`, `tombi`, `mypy`, and `pytest` from `dev/pyproject.toml`)
+- `make`
+- Python 3.10+ for the dev toolchain (the `import_media.py` script itself targets Python 3.9+)
+
+### Running Lint & Tests
+
+```bash
+make -C dev lint    # Run ruff (Python lint), tombi (TOML lint & format check), and mypy --strict
+make -C dev test    # Run the automated test suite with pytest via uv
+make -C dev check   # Run both lint and test
+```
+
+*(You can also `cd dev` and run `make lint`, `make test`, or `make check` directly.)*

@@ -2,6 +2,10 @@
 .DS_Store
 ._*
 
-# Python
+# Python / uv
 __pycache__/
 *.py[cod]
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/

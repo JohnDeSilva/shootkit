@@ -15,6 +15,7 @@ Run from inside the project folder and pass one or more source folders to search
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import os
 import re
@@ -357,7 +358,7 @@ class ImportConfig:
 
     @property
     def all_types(self) -> list[MediaTypeConfig]:
-        return [self.video, self.video_360, self.photo] + self.extra_types
+        return [self.video, self.video_360, self.photo, *self.extra_types]
 
     @property
     def all_video_extensions(self) -> set[str]:
@@ -2050,11 +2051,12 @@ def move_file_with_progress(
     if resume_offset == 0 and not promote_existing:
         try:
             os.replace(src, dst)
-            on_chunk(size)
-            return
         except OSError as exc:
             if exc.errno != errno.EXDEV:
                 raise
+        else:
+            on_chunk(size)
+            return
     copy_file_with_progress(
         src,
         dst,
@@ -2381,7 +2383,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     dest_roots = [project_dir / Path(t.destination) for t in config.all_types]
-    if not any(d.is_dir() or d.parent.is_dir() and d.parent != project_dir for d in dest_roots):
+    if not any(d.is_dir() or (d.parent.is_dir() and d.parent != project_dir) for d in dest_roots):
         expected = ", ".join(t.destination for t in config.all_types[:3])
         print(
             f"Error: Expected project destination folders ({expected}) inside {project_dir}.\n"
@@ -2428,7 +2430,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         date_source: str,
     ) -> None:
         bundle_items: list[PlannedTransfer] = []
-        for idx, fpath in enumerate([primary] + sidecars):
+        for idx, fpath in enumerate([primary, *sidecars]):
             seen_files.add(fpath)
             try:
                 fsize = fpath.stat().st_size
@@ -2687,10 +2689,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if not args.dry_run:
                         stray_part = get_part_path(dest_path)
                         if stray_part.exists():
-                            try:
+                            with contextlib.suppress(OSError):
                                 stray_part.unlink()
-                            except OSError:
-                                pass
                     skipped_count += 1
                     skipped_by_cat[item.category] += 1
                     ui.completed_files += 1

@@ -1,0 +1,450 @@
+"""Automated test suite for project_template/import_media.py."""
+
+from __future__ import annotations
+
+import os
+import pty
+import re
+import select
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TEMPLATE_DIR = REPO_ROOT / "project_template"
+MAC_EPOCH_OFFSET = 2082844800
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def make_box(btype: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I4s", 8 + len(payload), btype) + payload
+
+
+def make_mp4_with_mvhd(dt_utc: datetime) -> bytes:
+    qt_time = int(dt_utc.timestamp()) + MAC_EPOCH_OFFSET
+    mvhd_payload = struct.pack(">I4I", 0, qt_time, qt_time, 1000, 5000) + b"\x00" * 80
+    ftyp = make_box(b"ftyp", b"isom\x00\x00\x02\x00isommp41")
+    mdat = make_box(b"mdat", b"\x00" * 128)
+    moov = make_box(b"moov", make_box(b"mvhd", mvhd_payload))
+    return ftyp + mdat + moov
+
+
+def make_mov_with_qt_creationdate(iso_str: str) -> bytes:
+    key_bytes = b"com.apple.quicktime.creationdate"
+    key_entry = struct.pack(">I4s", 8 + len(key_bytes), b"mdta") + key_bytes
+    keys_box = make_box(b"keys", struct.pack(">II", 0, 1) + key_entry)
+    data_box = make_box(b"data", struct.pack(">II", 1, 0) + iso_str.encode("utf-8"))
+    item_box = make_box(struct.pack(">I", 1), data_box)
+    ilst_box = make_box(b"ilst", item_box)
+    meta_box = make_box(b"meta", struct.pack(">I", 0) + keys_box + ilst_box)
+    moov = make_box(b"moov", meta_box)
+    ftyp = make_box(b"ftyp", b"qt  \x00\x00\x00\x00qt  ")
+    return ftyp + moov
+
+
+def make_mkv_with_date_utc(dt_utc: datetime) -> bytes:
+    matroska_epoch = datetime(2001, 1, 1, tzinfo=timezone.utc)
+    ns = int((dt_utc - matroska_epoch).total_seconds() * 1_000_000_000)
+    date_elem = b"\x44\x61\x88" + ns.to_bytes(8, "big", signed=True)
+    info_elem = b"\x15\x49\xa9\x66" + bytes([0x80 | len(date_elem)]) + date_elem
+    seg_elem = b"\x18\x53\x80\x67" + bytes([0x80 | len(info_elem)]) + info_elem
+    ebml_elem = b"\x1a\x45\xdf\xa3\x80"
+    return ebml_elem + seg_elem
+
+
+def make_tiff_with_exif(exif_date: str, endian: str = "<") -> bytes:
+    dt_bytes = (exif_date + "\x00").encode("ascii")
+    ifd0_off = 8
+    exif_off = 8 + 18
+    str_off = exif_off + 18
+    bom = b"II" if endian == "<" else b"MM"
+    return (
+        bom
+        + struct.pack(endian + "HI", 42, ifd0_off)
+        + struct.pack(endian + "H", 1)
+        + struct.pack(endian + "HHII", 0x8769, 4, 1, exif_off)
+        + struct.pack(endian + "I", 0)
+        + struct.pack(endian + "H", 1)
+        + struct.pack(endian + "HHII", 0x9003, 2, len(dt_bytes), str_off)
+        + struct.pack(endian + "I", 0)
+        + dt_bytes
+    )
+
+
+def make_jpeg_with_exif(exif_date: str, endian: str = ">") -> bytes:
+    tiff = make_tiff_with_exif(exif_date, endian=endian)
+    app1_payload = b"Exif\x00\x00" + tiff
+    app1 = b"\xff\xe1" + struct.pack(">H", len(app1_payload) + 2) + app1_payload
+    return b"\xff\xd8" + app1 + b"\xff\xd9"
+
+
+class ImportMediaTestBase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmp.name)
+        self.proj = self.tmp_path / "project"
+        shutil.copytree(TEMPLATE_DIR, self.proj)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def run_import(self, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["./import_media.py", *args],
+            cwd=cwd or self.proj,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+
+class TestRoutingAndMetadata(ImportMediaTestBase):
+    def test_videos_360_and_photos_routing(self) -> None:
+        src = self.tmp_path / "sd_card"
+        sony_dir = src / "PRIVATE" / "M4ROOT" / "CLIP"
+        gopro_dir = src / "DCIM" / "100GOPRO"
+        insta_dir = src / "DCIM" / "Camera01"
+        photo_dir = src / "DCIM" / "100MSDCF"
+        iphone_dir = src / "iPhone"
+        for d in (sony_dir, gopro_dir, insta_dir, photo_dir, iphone_dir):
+            d.mkdir(parents=True)
+
+        # Sony MP4 + M01.XML + unrelated MEDIAPRO.XML + AppleDouble junk
+        (sony_dir / "C0001.MP4").write_bytes(b"fake sony mp4")
+        (sony_dir / "C0001M01.XML").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<NonRealTimeMeta xmlns="urn:schemas-professionalDisc:nonRealTimeMeta:ver.2.00">\n'
+            '  <CreationDate value="2026-10-23T23:45:00-07:00"/>\n'
+            "</NonRealTimeMeta>\n",
+            encoding="utf-8",
+        )
+        (sony_dir / "MEDIAPRO.XML").write_text("<root/>", encoding="utf-8")
+        (sony_dir / "._C0001.MP4").write_bytes(b"appledouble")
+
+        # GoPro MP4 (mvhd) + GL LRV + THM
+        (gopro_dir / "GX010123.MP4").write_bytes(
+            make_mp4_with_mvhd(datetime(2026, 3, 5, 18, 0, 0, tzinfo=timezone.utc))
+        )
+        (gopro_dir / "GL010123.LRV").write_bytes(b"gopro lrv")
+        (gopro_dir / "GX010123.THM").write_bytes(b"gopro thm")
+
+        # QuickTime MOV (explicit timezone) + MKV (DateUTC)
+        (gopro_dir / "qt_clip.mov").write_bytes(make_mov_with_qt_creationdate("2026-07-04T23:30:00-0700"))
+        (gopro_dir / "qt_clip.mov.xmp").write_text("<xmp/>", encoding="utf-8")
+        (gopro_dir / "render.mkv").write_bytes(
+            make_mkv_with_date_utc(datetime(2026, 11, 9, 18, 0, 0, tzinfo=timezone.utc))
+        )
+        (gopro_dir / "render.xml").write_text("<meta/>", encoding="utf-8")
+
+        # Insta360 dual-lens .insv + _01_/_11_ LRV + PRO_VID MP4 + Android MP4 control
+        (insta_dir / "VID_20261023_143210_00_001.insv").write_bytes(b"lens 00")
+        (insta_dir / "VID_20261023_143210_10_001.insv").write_bytes(b"lens 10")
+        (insta_dir / "LRV_20261023_143210_01_001.lrv").write_bytes(b"lrv 01")
+        (insta_dir / "LRV_20261023_143210_11_001.lrv").write_bytes(b"lrv 11")
+        (insta_dir / "PRO_VID_20260815_091500_00_002.mp4").write_bytes(b"pro mp4")
+        (insta_dir / "PRO_LRV_20260815_091500_01_002.lrv").write_bytes(b"pro lrv")
+        (insta_dir / "VID_20260601_120000.mp4").write_bytes(
+            make_mp4_with_mvhd(datetime(2026, 6, 1, 18, 0, 0, tzinfo=timezone.utc))
+        )
+
+        # Sony RAW + JPG + bare XMP (pairs with ARW) + double-ext JPG.xmp
+        (photo_dir / "DSC00123.ARW").write_bytes(make_tiff_with_exif("2026:10:23 14:32:10", endian="<"))
+        (photo_dir / "DSC00123.JPG").write_bytes(make_jpeg_with_exif("2026:10:23 14:32:10", endian=">"))
+        (photo_dir / "DSC00123.XMP").write_text("<xmp/>", encoding="utf-8")
+        (photo_dir / "DSC00123.JPG.xmp").write_text("<xmp/>", encoding="utf-8")
+
+        # iPhone Live Photo (HEIC + MOV + AAE -> AAE stays with HEIC)
+        heic = iphone_dir / "IMG_0042.HEIC"
+        heic.write_bytes(b"heic")
+        jul12 = datetime(2026, 7, 12, 12, 0, 0).timestamp()
+        os.utime(heic, (jul12, jul12))
+        (iphone_dir / "IMG_0042.AAE").write_text("<plist/>", encoding="utf-8")
+        (iphone_dir / "IMG_0042.MOV").write_bytes(
+            make_mp4_with_mvhd(datetime(2026, 7, 12, 18, 0, 0, tzinfo=timezone.utc))
+        )
+
+        res = self.run_import("-v", str(src))
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        expected = [
+            "01_source_files/00_video/10/23/C0001.MP4",
+            "01_source_files/00_video/10/23/C0001M01.XML",
+            "01_source_files/00_video/03/05/GX010123.MP4",
+            "01_source_files/00_video/03/05/GL010123.LRV",
+            "01_source_files/00_video/03/05/GX010123.THM",
+            "01_source_files/00_video/07/04/qt_clip.mov",
+            "01_source_files/00_video/07/04/qt_clip.mov.xmp",
+            "01_source_files/00_video/11/09/render.mkv",
+            "01_source_files/00_video/11/09/render.xml",
+            "01_source_files/00_video/06/01/VID_20260601_120000.mp4",
+            "01_source_files/00_video/07/12/IMG_0042.MOV",
+            "01_source_files/03_360_video/10/23/VID_20261023_143210_00_001.insv",
+            "01_source_files/03_360_video/10/23/VID_20261023_143210_10_001.insv",
+            "01_source_files/03_360_video/10/23/LRV_20261023_143210_01_001.lrv",
+            "01_source_files/03_360_video/10/23/LRV_20261023_143210_11_001.lrv",
+            "01_source_files/03_360_video/08/15/PRO_VID_20260815_091500_00_002.mp4",
+            "01_source_files/03_360_video/08/15/PRO_LRV_20260815_091500_01_002.lrv",
+            "01_source_files/02_photo/10/23/ARW/DSC00123.ARW",
+            "01_source_files/02_photo/10/23/ARW/DSC00123.XMP",
+            "01_source_files/02_photo/10/23/JPG/DSC00123.JPG",
+            "01_source_files/02_photo/10/23/JPG/DSC00123.JPG.xmp",
+            "01_source_files/02_photo/07/12/HEIC/IMG_0042.HEIC",
+            "01_source_files/02_photo/07/12/HEIC/IMG_0042.AAE",
+        ]
+        for rel in expected:
+            self.assertTrue((self.proj / rel).is_file(), f"Missing {rel}")
+
+        all_copied = [
+            p.name for p in (self.proj / "01_source_files").rglob("*") if p.is_file() and not p.name.startswith(".")
+        ]
+        self.assertNotIn("MEDIAPRO.XML", all_copied)
+        self.assertNotIn("._C0001.MP4", all_copied)
+        self.assertEqual(len(all_copied), len(expected))
+
+        # Self-exclusion when running against '.'
+        self_run = self.run_import(".")
+        self.assertEqual(self_run.returncode, 0)
+        self.assertIn("No media files found.", self_run.stdout)
+
+
+class TestDatePriorityAndFilenameDates(ImportMediaTestBase):
+    def test_filename_dates_and_date_priority_modes(self) -> None:
+        src = self.tmp_path / "dates"
+        src.mkdir()
+
+        (src / "Screenshot 2026-08-15 at 2.30.00 PM.png").write_bytes(b"png")
+        (src / "DJI_20260612143022_0001_D.MP4").write_bytes(b"dji")
+        (src / "02-14-2026_valentine.jpg").write_bytes(b"jpg")
+        (src / "2026-03-10_reencoded.mp4").write_bytes(
+            make_mp4_with_mvhd(datetime(2026, 11, 30, 18, 0, 0, tzinfo=timezone.utc))
+        )
+        (src / "PXL_20261024_021500123.jpg").write_bytes(make_jpeg_with_exif("2026:10:23 19:15:00"))
+
+        bad = src / "clip_20260230.mkv"
+        bad.write_bytes(b"bad")
+        jul20 = datetime(2026, 7, 20, 12, 0, 0).timestamp()
+        os.utime(bad, (jul20, jul20))
+
+        # Auto mode
+        r_auto = self.run_import(str(src))
+        self.assertEqual(r_auto.returncode, 0, r_auto.stderr)
+        screenshot_dst = self.proj / "01_source_files/02_photo/08/15/PNG/Screenshot 2026-08-15 at 2.30.00 PM.png"
+        self.assertTrue(screenshot_dst.is_file())
+        self.assertTrue((self.proj / "01_source_files/00_video/06/12/DJI_20260612143022_0001_D.MP4").is_file())
+        self.assertTrue((self.proj / "01_source_files/02_photo/02/14/JPG/02-14-2026_valentine.jpg").is_file())
+        self.assertTrue((self.proj / "01_source_files/00_video/03/10/2026-03-10_reencoded.mp4").is_file())
+        self.assertTrue((self.proj / "01_source_files/02_photo/10/23/JPG/PXL_20261024_021500123.jpg").is_file())
+        self.assertTrue((self.proj / "01_source_files/00_video/07/20/clip_20260230.mkv").is_file())
+
+        # --date-priority filename
+        proj_fn = self.tmp_path / "proj_fn"
+        shutil.copytree(TEMPLATE_DIR, proj_fn)
+        r_fn = self.run_import("--date-priority", "filename", str(src), cwd=proj_fn)
+        self.assertEqual(r_fn.returncode, 0, r_fn.stderr)
+        self.assertTrue((proj_fn / "01_source_files/02_photo/10/24/JPG/PXL_20261024_021500123.jpg").is_file())
+
+        # --date-priority metadata
+        proj_md = self.tmp_path / "proj_md"
+        shutil.copytree(TEMPLATE_DIR, proj_md)
+        r_md = self.run_import("--date-priority", "metadata", str(src), cwd=proj_md)
+        self.assertEqual(r_md.returncode, 0, r_md.stderr)
+        self.assertTrue((proj_md / "01_source_files/00_video/11/30/2026-03-10_reencoded.mp4").is_file())
+
+
+class TestResumableAndForce(ImportMediaTestBase):
+    def test_resume_partial_corrupt_new_files_and_force(self) -> None:
+        src = self.tmp_path / "card"
+        src.mkdir()
+
+        big_data = os.urandom(4 * 1024 * 1024)
+        corrupt_data = os.urandom(4 * 1024 * 1024)
+        trunc_data = os.urandom(3 * 1024 * 1024)
+        other_data = os.urandom(512 * 1024)
+
+        (src / "2026-10-23_big.mp4").write_bytes(big_data)
+        (src / "2026-10-23_corrupt.mp4").write_bytes(corrupt_data)
+        (src / "2026-10-23_trunc.mp4").write_bytes(trunc_data)
+        (src / "2026-10-23_other.mp4").write_bytes(other_data)
+
+        dest_dir = self.proj / "01_source_files" / "00_video" / "10" / "23"
+        dest_dir.mkdir(parents=True)
+
+        part_big = dest_dir / ".2026-10-23_big.mp4.part"
+        part_big.write_bytes(big_data[: 2_000_000])
+
+        part_corrupt = dest_dir / ".2026-10-23_corrupt.mp4.part"
+        bad_prefix = bytearray(corrupt_data[: 2_000_000])
+        bad_prefix[-1] ^= 0xFF
+        part_corrupt.write_bytes(bytes(bad_prefix))
+
+        (dest_dir / "2026-10-23_trunc.mp4").write_bytes(trunc_data[: 1_000_000])
+        existing_other = os.urandom(256 * 1024)
+        (dest_dir / "2026-10-23_other.mp4").write_bytes(existing_other)
+
+        r1 = self.run_import(str(src))
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertIn("resumed 2", r1.stdout)
+        self.assertEqual((dest_dir / "2026-10-23_big.mp4").read_bytes(), big_data)
+        self.assertFalse(part_big.exists())
+        self.assertEqual((dest_dir / "2026-10-23_corrupt.mp4").read_bytes(), corrupt_data)
+        self.assertFalse(part_corrupt.exists())
+        self.assertEqual((dest_dir / "2026-10-23_trunc.mp4").read_bytes(), trunc_data)
+        self.assertEqual((dest_dir / "2026-10-23_other.mp4").read_bytes(), existing_other)
+        self.assertEqual((dest_dir / "2026-10-23_other_1.mp4").read_bytes(), other_data)
+
+        # Add new files between runs
+        new_old = os.urandom(64 * 1024)
+        new_photo = os.urandom(32 * 1024)
+        (src / "2026-08-01_earlier.mp4").write_bytes(new_old)
+        (src / "2026-11-15_pic.arw").write_bytes(new_photo)
+
+        r2 = self.run_import(str(src))
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("copied 2", r2.stdout)
+        self.assertIn("skipped 4", r2.stdout)
+        self.assertEqual((self.proj / "01_source_files/00_video/08/01/2026-08-01_earlier.mp4").read_bytes(), new_old)
+        self.assertEqual((self.proj / "01_source_files/02_photo/11/15/ARW/2026-11-15_pic.arw").read_bytes(), new_photo)
+
+        # Force copy overwrites cleanly
+        updated_big = os.urandom(4 * 1024 * 1024)
+        (src / "2026-10-23_big.mp4").write_bytes(updated_big)
+        r3 = self.run_import("--force", str(src))
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertIn("copied 6", r3.stdout)
+        self.assertIn("skipped 0", r3.stdout)
+        self.assertEqual((dest_dir / "2026-10-23_big.mp4").read_bytes(), updated_big)
+        self.assertEqual((dest_dir / "2026-10-23_other.mp4").read_bytes(), other_data)
+
+
+class TestTomlConfigAndSorting(ImportMediaTestBase):
+    def test_defaults_when_no_toml_and_init_config(self) -> None:
+        toml_path = self.proj / "import_media.toml"
+        template_text = toml_path.read_text(encoding="utf-8")
+        toml_path.unlink()
+
+        src = self.tmp_path / "card"
+        src.mkdir()
+        (src / "2026-10-23_clip.mp4").write_bytes(b"mp4")
+
+        r1 = self.run_import(str(src))
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertIn("Config:  defaults", r1.stdout)
+
+        r_init = self.run_import("--init-config")
+        self.assertEqual(r_init.returncode, 0, r_init.stderr)
+        self.assertEqual(toml_path.read_text(encoding="utf-8"), template_text)
+
+        # Refuses overwrite without --force
+        r_dup = self.run_import("--init-config")
+        self.assertEqual(r_dup.returncode, 1)
+
+        # Overwrites with --force
+        r_force = self.run_import("--init-config", "--force")
+        self.assertEqual(r_force.returncode, 0, r_force.stderr)
+
+    def test_custom_toml_and_bundle_sorting(self) -> None:
+        src = self.tmp_path / "card"
+        src.mkdir()
+        (src / "2026-10-20_huge.mp4").write_bytes(b"a" * 300_000)
+        (src / "2026-10-20_huge.xml").write_text("<m/>", encoding="utf-8")
+        (src / "2026-10-25_med.arw").write_bytes(b"b" * 100_000)
+        (src / "2026-10-25_med.xmp").write_text("<x/>", encoding="utf-8")
+        (src / "2026-10-23_tiny.jpg").write_bytes(b"c" * 10_000)
+        (src / "2026-10-23_boom.wav").write_bytes(b"d" * 20_000)
+
+        def dry_order(*extra: str) -> list[str]:
+            r = self.run_import("--dry-run", *extra, str(src))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out: list[str] = []
+            for ln in r.stdout.splitlines():
+                if "COPY" in ln and "->" in ln:
+                    out.append(ln.split("COPY", 1)[1].strip().split(" -> ")[0].strip())
+            return out
+
+        self.assertEqual(
+            dry_order(),
+            [
+                "2026-10-23_tiny.jpg",
+                "2026-10-25_med.arw",
+                "2026-10-25_med.xmp",
+                "2026-10-20_huge.mp4",
+                "2026-10-20_huge.xml",
+            ],
+        )
+        self.assertEqual(
+            dry_order("--sort", "largest"),
+            [
+                "2026-10-20_huge.mp4",
+                "2026-10-20_huge.xml",
+                "2026-10-25_med.arw",
+                "2026-10-25_med.xmp",
+                "2026-10-23_tiny.jpg",
+            ],
+        )
+
+        # Custom config with custom [types.audio] and folder_format
+        custom = self.proj / "custom.toml"
+        custom.write_text(
+            '[general]\nsort_order = "date"\n\n'
+            '[types.audio]\nlabel = "Audio"\ndestination = "01_source_files/01_audio"\n'
+            'folder_format = "{date}"\nextensions = [".wav"]\n',
+            encoding="utf-8",
+        )
+        r_custom = self.run_import("-c", str(custom), str(src))
+        self.assertEqual(r_custom.returncode, 0, r_custom.stderr)
+        self.assertTrue((self.proj / "01_source_files/01_audio/2026-10-23/2026-10-23_boom.wav").is_file())
+
+
+class TestLivePtyDisplay(ImportMediaTestBase):
+    def test_pty_progress_bar_alignment_and_no_eta(self) -> None:
+        src = self.tmp_path / "card"
+        src.mkdir()
+        (src / "2026-10-23_clip.mp4").write_bytes(b"\x00" * (1024 * 1024))
+        (src / "2026-10-23_photo.arw").write_bytes(b"\x01" * 256_000)
+
+        master_fd, slave_fd = pty.openpty()
+        proc = subprocess.Popen(
+            ["./import_media.py", str(src)],
+            cwd=self.proj,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            env=dict(os.environ, COLUMNS="90", LINES="24"),
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        chunks: list[bytes] = []
+        while True:
+            rlist, _, _ = select.select([master_fd], [], [], 0.5)
+            if rlist:
+                try:
+                    data = os.read(master_fd, 4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+                except OSError:
+                    break
+            elif proc.poll() is not None:
+                break
+        os.close(master_fd)
+        self.assertEqual(proc.wait(), 0)
+
+        raw = b"".join(chunks).decode("utf-8", errors="replace")
+        self.assertIn("\x1b[?25l", raw)
+        self.assertIn("\x1b[?25h", raw)
+
+        clean = ANSI_RE.sub("", raw).replace("\r", "")
+        self.assertNotIn("ETA", clean)
+        self.assertIn("100.0%", clean)
+        idx = clean.rfind("┌─ Copying Files")
+        self.assertGreaterEqual(idx, 0)
+        box_lines = [ln for ln in clean[idx:].splitlines() if ln.startswith(("┌", "│", "└"))]
+        self.assertEqual(len({len(ln) for ln in box_lines}), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

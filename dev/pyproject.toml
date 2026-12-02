@@ -1,0 +1,45 @@
+[project]
+name = "shootkit-dev"
+version = "0.1.0"
+description = "Development tooling, linting, typechecking, and tests for shootkit"
+requires-python = ">=3.10"
+
+[dependency-groups]
+dev = [
+  "mypy",
+  "pytest",
+  "ruff",
+  "tombi",
+]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_ignores = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py39"
+line-length = 120
+
+[tool.ruff.lint]
+select = [
+  "B",
+  "E",
+  "F",
+  "I",
+  "PIE",
+  "PLW",
+  "PYI",
+  "RUF",
+  "SIM",
+  "TRY",
+  "UP",
+  "W",
+]
+ignore = ["TRY003"]
+
+[tool.uv]
+package = false
