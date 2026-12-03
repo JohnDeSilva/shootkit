@@ -1755,9 +1755,9 @@ class ManifestEntry:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "src_path": self.src_path,
             "src_size": self.src_size,
             "src_mtime_ns": self.src_mtime_ns,
-            "dest_rel": self.dest_rel,
             "blake2b": self.blake2b,
             "type_key": self.type_key,
             "category": self.category,
@@ -1769,11 +1769,11 @@ class ManifestEntry:
         }
 
     @classmethod
-    def from_dict(cls, src_path: str, data: dict[str, Any]) -> ManifestEntry | None:
+    def from_dict(cls, dest_rel: str, data: dict[str, Any]) -> ManifestEntry | None:
         try:
+            src_path = str(data["src_path"])
             src_size = int(data["src_size"])
             src_mtime_ns = int(data["src_mtime_ns"])
-            dest_rel = str(data["dest_rel"])
             blake2b_raw = data.get("blake2b")
             blake2b = str(blake2b_raw) if isinstance(blake2b_raw, str) and blake2b_raw else None
             type_key = str(data.get("type_key", ""))
@@ -1785,7 +1785,7 @@ class ManifestEntry:
             is_primary = bool(data.get("is_primary", True))
         except (KeyError, TypeError, ValueError):
             return None
-        if src_size < 0 or not dest_rel:
+        if src_size < 0 or not dest_rel or not src_path:
             return None
         return cls(
             src_path=src_path,
@@ -1804,15 +1804,32 @@ class ManifestEntry:
 
 
 class TransferManifest:
-    """Crash-safe per-file transfer manifest stored at <project>/.import_media_manifest.json."""
+    """Crash-safe per-file transfer manifest stored at <project>/.import_media_manifest.json.
+
+    Keyed by destination relative path (`dest_rel`) so multiple transfers from reused SD card
+    mount paths (e.g. /Volumes/Untitled) never overwrite each other's manifest records, with
+    an in-memory index by source path for O(1) fast-restart lookups.
+    """
 
     def __init__(self, project_dir: Path) -> None:
         self.project_dir = project_dir
         self.path = project_dir / MANIFEST_FILENAME
         self.entries: dict[str, ManifestEntry] = {}
+        self._by_src: dict[str, dict[str, ManifestEntry]] = {}
         self.loaded_from_disk = False
         self._dirty_count = 0
         self._last_save = time.monotonic()
+
+    def _index(self, entry: ManifestEntry) -> None:
+        prev = self.entries.get(entry.dest_rel)
+        if prev is not None and prev.src_path != entry.src_path:
+            old_bucket = self._by_src.get(prev.src_path)
+            if old_bucket is not None:
+                old_bucket.pop(entry.dest_rel, None)
+                if not old_bucket:
+                    self._by_src.pop(prev.src_path, None)
+        self.entries[entry.dest_rel] = entry
+        self._by_src.setdefault(entry.src_path, {})[entry.dest_rel] = entry
 
     @classmethod
     def load(cls, project_dir: Path, warnings: list[str] | None = None) -> TransferManifest:
@@ -1829,20 +1846,34 @@ class TransferManifest:
             if warnings is not None:
                 warnings.append(f"Invalid manifest format in {manifest.path} (continuing without cached manifest)")
             return manifest
-        for src_key, item in raw["entries"].items():
-            if not isinstance(src_key, str) or not isinstance(item, dict):
+        for dest_rel, item in raw["entries"].items():
+            if not isinstance(dest_rel, str) or not isinstance(item, dict):
                 continue
-            entry = ManifestEntry.from_dict(src_key, item)
+            entry = ManifestEntry.from_dict(dest_rel, item)
             if entry is not None:
-                manifest.entries[src_key] = entry
+                manifest._index(entry)
         manifest.loaded_from_disk = True
         return manifest
 
-    def get(self, src: Path) -> ManifestEntry | None:
-        return self.entries.get(str(src))
+    def get_by_dest(self, dest_rel: str) -> ManifestEntry | None:
+        return self.entries.get(dest_rel)
+
+    def find_by_source(self, src: Path, src_size: int, src_mtime_ns: int) -> list[ManifestEntry]:
+        bucket = self._by_src.get(str(src))
+        if not bucket:
+            return []
+        return [e for e in bucket.values() if e.src_size == src_size and e.src_mtime_ns == src_mtime_ns]
 
     def record(self, entry: ManifestEntry) -> None:
-        self.entries[entry.src_path] = entry
+        existing = self.entries.get(entry.dest_rel)
+        if (
+            existing is not None
+            and entry.blake2b is None
+            and existing.blake2b is not None
+            and existing.src_size == entry.src_size
+        ):
+            entry.blake2b = existing.blake2b
+        self._index(entry)
         self._dirty_count += 1
         now = time.monotonic()
         if self._dirty_count >= 25 or (now - self._last_save) >= 2.0:
@@ -2191,6 +2222,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--verify-full",
         action="store_true",
         help="Verify all transferred files with full BLAKE2b checksums and exit.",
+    )
+    verify_group.add_argument(
+        "--remove-orphans",
+        action="store_true",
+        help="Remove orphaned .part staging files from project destination folders (supports --dry-run) and exit.",
     )
     filter_group = parser.add_mutually_exclusive_group()
     filter_group.add_argument(
@@ -3045,24 +3081,24 @@ def _match_primary_manifest(
     """Return (entry, dest_path, shoot_dt) when a primary file matches a valid manifest record."""
     if manifest is None:
         return None
-    entry = manifest.get(src)
-    if entry is None or entry.type_key != type_cfg.key or entry.date_priority != date_priority:
-        return None
     src_stat = _safe_stat_size_mtime(src)
-    if src_stat is None or src_stat != (entry.src_size, entry.src_mtime_ns):
+    if src_stat is None:
         return None
-    try:
-        shoot_dt = datetime.strptime(entry.shoot_date, "%Y-%m-%d")
-    except ValueError:
-        return None
-    dest_path = project_dir / Path(entry.dest_rel)
-    dest_size = _safe_file_size(dest_path)
-    if dest_size != entry.src_size:
-        return None
-    expected_dir = format_destination_dir(project_dir, type_cfg, src, shoot_dt)
-    if dest_path.parent != expected_dir:
-        return None
-    return entry, dest_path, shoot_dt
+    for entry in manifest.find_by_source(src, src_stat[0], src_stat[1]):
+        if entry.type_key != type_cfg.key or entry.date_priority != date_priority:
+            continue
+        try:
+            shoot_dt = datetime.strptime(entry.shoot_date, "%Y-%m-%d")
+        except ValueError:
+            continue
+        dest_path = project_dir / Path(entry.dest_rel)
+        if _safe_file_size(dest_path) != entry.src_size:
+            continue
+        expected_dir = format_destination_dir(project_dir, type_cfg, src, shoot_dt)
+        if dest_path.parent != expected_dir:
+            continue
+        return entry, dest_path, shoot_dt
+    return None
 
 
 def _match_sidecar_manifest(
@@ -3074,18 +3110,17 @@ def _match_sidecar_manifest(
     """Return (entry, dest_path) when a sidecar file matches a valid manifest record in dest_dir."""
     if manifest is None:
         return None
-    entry = manifest.get(src)
-    if entry is None:
-        return None
     src_stat = _safe_stat_size_mtime(src)
-    if src_stat is None or src_stat != (entry.src_size, entry.src_mtime_ns):
+    if src_stat is None:
         return None
-    dest_path = project_dir / Path(entry.dest_rel)
-    if dest_path.parent != dest_dir:
-        return None
-    if _safe_file_size(dest_path) != entry.src_size:
-        return None
-    return entry, dest_path
+    for entry in manifest.find_by_source(src, src_stat[0], src_stat[1]):
+        dest_path = project_dir / Path(entry.dest_rel)
+        if dest_path.parent != dest_dir:
+            continue
+        if _safe_file_size(dest_path) != entry.src_size:
+            continue
+        return entry, dest_path
+    return None
 
 
 def collect_planned_bundles(
@@ -3557,15 +3592,10 @@ def execute_plan(
                                 with contextlib.suppress(OSError):
                                     stray_part.unlink()
                             if manifest is not None:
-                                prev_entry = manifest.get(item.src)
+                                prev_entry = manifest.get_by_dest(rel_dest.as_posix())
                                 prev_hash = (
                                     prev_entry.blake2b
-                                    if (
-                                        prev_entry is not None
-                                        and prev_entry.src_size == item.size
-                                        and prev_entry.src_mtime_ns == item.src_mtime_ns
-                                        and prev_entry.dest_rel == rel_dest.as_posix()
-                                    )
+                                    if (prev_entry is not None and prev_entry.src_size == item.size)
                                     else None
                                 )
                                 manifest.record(
@@ -3726,21 +3756,27 @@ def build_verify_targets_from_plan(
             )
             continue
 
-        entry = manifest.get(item.src) if manifest is not None else None
-        if (
-            entry is not None
-            and entry.src_size == item.size
-            and entry.src_mtime_ns == item.src_mtime_ns
-            and (project_dir / Path(entry.dest_rel)).parent == item.dest_dir
-        ):
+        matched_entry = (
+            next(
+                (
+                    e
+                    for e in manifest.find_by_source(item.src, item.size, item.src_mtime_ns)
+                    if (project_dir / Path(e.dest_rel)).parent == item.dest_dir
+                ),
+                None,
+            )
+            if manifest is not None
+            else None
+        )
+        if matched_entry is not None:
             targets.append(
                 VerifyTarget(
                     src=item.src,
-                    dest_path=project_dir / Path(entry.dest_rel),
+                    dest_path=project_dir / Path(matched_entry.dest_rel),
                     category=item.category,
                     ext=item.ext,
                     expected_size=item.size,
-                    expected_blake2b=entry.blake2b,
+                    expected_blake2b=matched_entry.blake2b,
                     from_manifest=True,
                     source_available=True,
                 )
@@ -3808,6 +3844,7 @@ def build_verify_targets_from_manifest(
 def _find_orphaned_part_files(dest_roots: Sequence[Path], known_parts: set[Path]) -> list[Path]:
     """Find any stray .*.part files under project destination folders not already accounted for."""
     orphans: list[Path] = []
+    seen: set[Path] = set()
     for root in dest_roots:
         if not root.is_dir():
             continue
@@ -3815,9 +3852,88 @@ def _find_orphaned_part_files(dest_roots: Sequence[Path], known_parts: set[Path]
             for fname in sorted(files):
                 if fname.startswith(".") and fname.endswith(".part"):
                     part_p = Path(dirpath) / fname
-                    if part_p not in known_parts:
+                    if part_p not in known_parts and part_p not in seen:
+                        seen.add(part_p)
                         orphans.append(part_p)
+    orphans.sort()
     return orphans
+
+
+def handle_remove_orphans(
+    args: argparse.Namespace,
+    project_dir: Path,
+    config: ImportConfig,
+    dest_roots: Sequence[Path],
+    theme: Theme,
+) -> int:
+    """Find and remove orphaned .*.part staging files inside the project's destination folders."""
+    if args.videos_only:
+        scan_roots = [
+            project_dir / Path(config.video.destination),
+            project_dir / Path(config.video_360.destination),
+        ]
+    elif args.photos_only:
+        scan_roots = [project_dir / Path(config.photo.destination)]
+    else:
+        scan_roots = list(dest_roots)
+
+    mode_tags = [theme.cyan("[REMOVE ORPHANS]")]
+    if args.dry_run:
+        mode_tags.append(theme.yellow("[DRY RUN]"))
+    print(f"{theme.bold_cyan('shootkit · import_media')} {' '.join(mode_tags)}")
+    print(f"{theme.dim('Project:')} {project_dir}\n")
+
+    orphans = _find_orphaned_part_files(scan_roots, set())
+    if not orphans:
+        print("No orphaned .part files found.")
+        return 0
+
+    removed_count = 0
+    freed_bytes = 0
+    for part_path in orphans:
+        size = _safe_file_size(part_path) or 0
+        rel_path = _rel_display(part_path, project_dir)
+        final_name = part_path.name[1:-5]
+        final_exists = bool(final_name) and (part_path.parent / final_name).is_file()
+        note = "(final file exists)" if final_exists else "(incomplete transfer)"
+
+        if args.dry_run:
+            print(
+                f"  {theme.yellow('·')} {theme.yellow('REMOVE')} {rel_path} "
+                f"{theme.dim(f'({format_bytes(size)}) {note}')}"
+            )
+            removed_count += 1
+            freed_bytes += size
+            continue
+
+        _make_writable(part_path)
+        try:
+            part_path.unlink()
+        except OSError as exc:
+            err = _os_error("removing orphaned .part file", exc, dst=part_path)
+            print(f"\n{err.format_message(theme)}", file=sys.stderr)
+            return 1
+
+        print(
+            f"  {theme.green('✓')} {theme.green('REMOVE')} {rel_path} "
+            f"{theme.dim(f'({format_bytes(size)}) {note}')}"
+        )
+        removed_count += 1
+        freed_bytes += size
+
+    print()
+    noun = "file" if removed_count == 1 else "files"
+    if args.dry_run:
+        print(
+            f"{theme.yellow('[DRY RUN]')} Would remove {removed_count} orphaned .part {noun} "
+            f"({format_bytes(freed_bytes)})."
+        )
+    else:
+        print(
+            f"{theme.bold_green('Cleaned up')} {removed_count} orphaned .part {noun} "
+            f"(freed {format_bytes(freed_bytes)})."
+        )
+    return 0
 
 
 def execute_verification(
@@ -4098,7 +4214,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 2
 
-    if not args.sources and verify_mode is None:
+    if args.remove_orphans:
+        bad_flags = [flag for flag, active in (("--move", args.move), ("--force", args.force)) if active]
+        if bad_flags:
+            print(
+                f"Error: --remove-orphans cannot be combined with {', '.join(bad_flags)}.",
+                file=sys.stderr,
+            )
+            return 2
+        if args.sources:
+            print(
+                "Error: --remove-orphans scans the project's destination folders and does not take source folders.\n"
+                "Pass -p / --project to target a different project directory.",
+                file=sys.stderr,
+            )
+            return 2
+
+    if not args.sources and verify_mode is None and not args.remove_orphans:
         print(
             "Error: At least one source folder is required (or pass --init-config to generate a config file).",
             file=sys.stderr,
@@ -4142,6 +4274,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
+
+    if args.remove_orphans:
+        return handle_remove_orphans(args, project_dir, config, dest_roots, theme)
 
     valid_sources: list[Path] = []
     for src in args.sources:

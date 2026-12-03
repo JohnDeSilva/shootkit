@@ -707,10 +707,17 @@ class TestManifestAndVerification(ImportMediaTestBase):
         manifest_path = self.proj / ".import_media_manifest.json"
         self.assertTrue(manifest_path.is_file())
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(data["version"], 1)
         entries = data["entries"]
         self.assertEqual(len(entries), 3)
-        self.assertEqual(entries[str(clip.resolve())]["blake2b"], hashlib.blake2b(clip_data).hexdigest())
-        self.assertEqual(entries[str(photo.resolve())]["blake2b"], hashlib.blake2b(photo_data).hexdigest())
+        self.assertEqual(
+            entries["01_source_files/00_video/10/23/2026-10-23_clip.mp4"]["blake2b"],
+            hashlib.blake2b(clip_data).hexdigest(),
+        )
+        self.assertEqual(
+            entries["01_source_files/02_photo/10/23/JPG/DSC00001.JPG"]["blake2b"],
+            hashlib.blake2b(photo_data).hexdigest(),
+        )
 
         # Restart hits manifest cache cleanly (verbose shows "(verified in manifest)")
         r2 = self.run_import("-v", str(src))
@@ -838,6 +845,121 @@ class TestManifestAndVerification(ImportMediaTestBase):
         self.assertIn("Post-transfer verification [VERIFY FULL]", r_full.stdout)
         self.assertIn("Verified OK", r_full.stdout)
         self.assertIn("blake2b", r_full.stdout)
+
+    def test_reused_sd_card_mount_path_preserves_all_manifest_entries(self) -> None:
+        """Two cards mounted at the same path (e.g. /Volumes/Untitled) keep separate manifest entries."""
+        card_mount = self.tmp_path / "Untitled" / "DCIM"
+        card_mount.mkdir(parents=True)
+        card_file = card_mount / "2026-10-23_DSC00001.ARW"
+
+        # Card 1 import
+        card1_data = os.urandom(80_000)
+        card_file.write_bytes(card1_data)
+        t1 = datetime(2026, 10, 23, 10, 0, 0).timestamp()
+        os.utime(card_file, (t1, t1))
+        r1 = self.run_import(str(self.tmp_path / "Untitled"))
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+
+        # Swap in Card 2 at the exact same path with different bytes and timestamp
+        card2_data = os.urandom(90_000)
+        card_file.write_bytes(card2_data)
+        t2 = datetime(2026, 10, 23, 14, 0, 0).timestamp()
+        os.utime(card_file, (t2, t2))
+        r2 = self.run_import(str(self.tmp_path / "Untitled"))
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("renamed 1", r2.stdout)
+
+        # Both destination files exist AND both remain tracked in the manifest
+        manifest_data = json.loads((self.proj / ".import_media_manifest.json").read_text(encoding="utf-8"))
+        entries = manifest_data["entries"]
+        self.assertIn("01_source_files/02_photo/10/23/ARW/2026-10-23_DSC00001.ARW", entries)
+        self.assertIn("01_source_files/02_photo/10/23/ARW/2026-10-23_DSC00001_1.ARW", entries)
+        self.assertEqual(
+            entries["01_source_files/02_photo/10/23/ARW/2026-10-23_DSC00001.ARW"]["blake2b"],
+            hashlib.blake2b(card1_data).hexdigest(),
+        )
+        self.assertEqual(
+            entries["01_source_files/02_photo/10/23/ARW/2026-10-23_DSC00001_1.ARW"]["blake2b"],
+            hashlib.blake2b(card2_data).hexdigest(),
+        )
+
+        # Manifest-only --verify-full checks BOTH Card 1 and Card 2 files
+        r_ver = self.run_import("--verify-full")
+        self.assertEqual(r_ver.returncode, 0, r_ver.stderr)
+        self.assertIn("2/2 files", r_ver.stdout)
+
+        # Corrupt Card 1's file -> manifest-only --verify-full still detects it!
+        dst1 = self.proj / "01_source_files/02_photo/10/23/ARW/2026-10-23_DSC00001.ARW"
+        bad1 = bytearray(card1_data)
+        bad1[0] ^= 0xFF
+        dst1.write_bytes(bytes(bad1))
+        r_bad = self.run_import("--verify-full")
+        self.assertEqual(r_bad.returncode, 1)
+        self.assertIn("CORRUPT", r_bad.stdout)
+
+    def test_remove_orphans_flag(self) -> None:
+        # Rejects invalid combinations
+        r_with_src = self.run_import("--remove-orphans", str(self.tmp_path))
+        self.assertEqual(r_with_src.returncode, 2)
+        r_with_force = self.run_import("--remove-orphans", "--force")
+        self.assertEqual(r_with_force.returncode, 2)
+
+        # Clean project reports none found
+        r_empty = self.run_import("--remove-orphans")
+        self.assertEqual(r_empty.returncode, 0, r_empty.stderr)
+        self.assertIn("No orphaned .part files found.", r_empty.stdout)
+
+        # Create video + photo orphaned .part files (one alongside final file, one locked/read-only)
+        vid_dir = self.proj / "01_source_files/00_video/10/23"
+        pho_dir = self.proj / "01_source_files/02_photo/10/23/ARW"
+        vid_dir.mkdir(parents=True)
+        pho_dir.mkdir(parents=True)
+
+        vid_final = vid_dir / "C0001.MP4"
+        vid_final.write_bytes(b"complete video")
+        vid_part = vid_dir / ".C0001.MP4.part"
+        vid_part.write_bytes(b"stale part")
+
+        pho_part = pho_dir / ".DSC00001.ARW.part"
+        pho_part.write_bytes(b"incomplete raw bytes")
+        os.chmod(pho_part, 0o444)
+
+        chflags = getattr(os, "chflags", None)
+        uf_immutable = int(getattr(stat, "UF_IMMUTABLE", 0))
+        if callable(chflags) and uf_immutable:
+            with contextlib.suppress(OSError):
+                chflags(pho_part, uf_immutable)
+
+        try:
+            # --dry-run previews without deleting
+            r_dry = self.run_import("--remove-orphans", "--dry-run")
+            self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+            self.assertIn("Would remove 2 orphaned .part files", r_dry.stdout)
+            self.assertIn("(final file exists)", r_dry.stdout)
+            self.assertIn("(incomplete transfer)", r_dry.stdout)
+            self.assertTrue(vid_part.is_file())
+            self.assertTrue(pho_part.is_file())
+
+            # --videos-only removes only the video .part file
+            r_vids = self.run_import("--remove-orphans", "--videos-only")
+            self.assertEqual(r_vids.returncode, 0, r_vids.stderr)
+            self.assertIn("Cleaned up 1 orphaned .part file", r_vids.stdout)
+            self.assertFalse(vid_part.exists())
+            self.assertTrue(vid_final.is_file())
+            self.assertTrue(pho_part.is_file())
+
+            # Full --remove-orphans unlocks and removes the locked photo .part file too
+            r_all = self.run_import("--remove-orphans")
+            self.assertEqual(r_all.returncode, 0, r_all.stderr)
+            self.assertIn("Cleaned up 1 orphaned .part file", r_all.stdout)
+            self.assertFalse(pho_part.exists())
+        finally:
+            if pho_part.exists():
+                if callable(chflags) and uf_immutable:
+                    with contextlib.suppress(OSError):
+                        chflags(pho_part, 0)
+                with contextlib.suppress(OSError):
+                    os.chmod(pho_part, 0o644)
 
 
 if __name__ == "__main__":
